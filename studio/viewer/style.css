@@ -79,3 +79,12 @@ dialog menu { display:flex; justify-content:flex-end; gap:6px; margin:0; padding
 .selbtns { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; font-family:system-ui, sans-serif; }
 .selbtns button { font-size:12px; padding:2px 8px; }
 #sel .list li { cursor:default; margin-bottom:2px; }
+.animbar { position:absolute; left:50%; bottom:30px; transform:translateX(-50%); display:flex; align-items:center; gap:8px; background:rgba(255,255,255,.95); border:1px solid var(--line); border-radius:8px; padding:5px 10px; box-shadow:0 4px 14px rgba(0,0,0,.12); z-index:3; }
+.animbar[hidden] { display:none; }
+.animbar .as { width:220px; }
+.animbar .al { font:12px Consolas, monospace; min-width:120px; }
+.animbar .ap { width:34px; }
+#animPop { position:absolute; top:8px; right:12px; z-index:6; background:#fff; border:1px solid var(--line); border-radius:8px; box-shadow:0 6px 22px rgba(0,0,0,.14); padding:10px 12px; width:380px; }
+#animPop .row { display:flex; align-items:center; gap:6px; margin:5px 0; flex-wrap:wrap; }
+#animPop input[type=number] { width:70px; font:inherit; }
+#animPop select { max-width:280px; }

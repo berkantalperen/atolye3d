@@ -26,6 +26,9 @@ The user looks at the model there, measures, and clicks points to leave notes fo
     `selection` lists each item, e.g. a face with area, plane normal+offset or cylinder Ø/axis/height, an edge with
     length, straight direction or circle Ø/centre, a part with its bbox. Use these numbers to find the exact line in
     the script (Sculta does not export face names, so match by position, Ø and the part name).
+  - Motion: `animate` sweeps top-level numeric parameters (pose inputs like `open_deg = 0`) and plays the frames
+    (`preset=<param>` uses a `# @anim <param> <from> <to> <sec>s <easing>` line under units()). `get_params` lists them.
+    Show mechanisms moving instead of describing them.
   - Anything else: `eval_js` runs JavaScript in the viewer (`app`, `THREE`).
 
 ## Conventions

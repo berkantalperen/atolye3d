@@ -13,6 +13,10 @@ Sculta frame (Z up) in millimetres.
 from __future__ import annotations
 
 import base64
+import hashlib
+import math
+import re
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import queue
@@ -101,8 +105,9 @@ class Builds:
             time.sleep(0.4)
 
 
-def run_sculta(src: Path, out: Path, cwd: Path) -> dict:
-    cmd = [SCULTA, "eval", "--scene", "--json", "--critique", "--profile", "mechanical",
+def run_sculta(src: Path, out: Path, cwd: Path, fast: bool = False) -> dict:
+    # --smooth 30: parts that never call smooth()/flat() get smooth normals (no faceted look)
+    cmd = [SCULTA, "eval", "--scene", "--json", "--smooth", "30"] + ([] if fast else ["--critique", "--profile", "mechanical"]) + [
            "--out", str(out), str(src)]
     try:
         p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
@@ -167,6 +172,71 @@ def load_features(name: str, rev: str | None = None) -> dict:
     if not fj.exists() or fj.stat().st_mtime < glb.stat().st_mtime:
         fj.write_text(json.dumps(extract_features(glb)), encoding="utf-8")
     return json.loads(fj.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------- animation (parameter sweeps)
+
+PARAM_RE = re.compile(r"^([A-Za-z_]\w*)\s*=\s*(-?\d+(?:\.\d+)?)\s*(?:#\s*(.*))?$", re.M)
+ANIM = BUILD / "anim"
+POOL = ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 4) - 1))
+
+
+def design_params(name: str) -> list[dict]:
+    text = (DESIGNS / f"{name}.sculta").read_text(encoding="utf-8")
+    return [{"name": m.group(1), "value": float(m.group(2)), "comment": m.group(3) or ""}
+            for m in PARAM_RE.finditer(text) if not m.group(1).startswith("_")]
+
+
+ANIM_RE = re.compile(r"^#\s*@anim\s+([A-Za-z_]\w*)\s+(-?[\d.]+)\s+(-?[\d.]+)(?:\s+([\d.]+)s)?(?:\s+([\w-]+))?", re.M)
+EASE_ALIAS = {"ease-in-out": "smooth", "smooth": "smooth", "linear": "linear", "ease-in": "in", "in": "in", "ease-out": "out", "out": "out"}
+
+
+def design_anims(name: str) -> list[dict]:
+    """Animation presets declared in the script: '# @anim <param> <from> <to> [<seconds>s] [easing]'."""
+    text = (DESIGNS / f"{name}.sculta").read_text(encoding="utf-8")
+    return [{"param": m.group(1), "from": float(m.group(2)), "to": float(m.group(3)),
+             "seconds": float(m.group(4) or 2), "easing": EASE_ALIAS.get((m.group(5) or "smooth").lower(), "smooth")}
+            for m in ANIM_RE.finditer(text)]
+
+
+def ease(t: float, kind: str) -> float:
+    if kind == "linear":
+        return t
+    if kind == "in":
+        return t * t
+    if kind == "out":
+        return 1 - (1 - t) * (1 - t)
+    return 0.5 - 0.5 * math.cos(math.pi * t)  # smooth: slow start, slow stop
+
+
+def build_animation(name: str, tracks: list[dict], frames: int = 36, easing: str = "smooth") -> dict:
+    """Build one GLB per frame with the script's top-level parameters swept (sculta itself has no time)."""
+    text = (DESIGNS / f"{name}.sculta").read_text(encoding="utf-8")
+    known = {p["name"] for p in design_params(name)}
+    for tr in tracks:
+        if tr["param"] not in known:
+            raise ValueError(f"{name} betiğinde sayısal üst düzey parametre yok: {tr['param']} (var olanlar: {sorted(known)})")
+    frames = max(2, min(int(frames), 120))
+    key = hashlib.sha1((text + json.dumps([tracks, frames, easing], sort_keys=True)).encode()).hexdigest()[:16]
+    d = ANIM / f"{name}-{key}"
+    d.mkdir(parents=True, exist_ok=True)
+    jobs, rows = [], []
+    for i in range(frames):
+        t = ease(i / (frames - 1), easing)
+        vals = {tr["param"]: tr["from"] + (tr["to"] - tr["from"]) * t for tr in tracks}
+        src = text
+        for k, v in vals.items():
+            src = re.sub(rf"^{re.escape(k)}\s*=\s*[^#\n]*", f"{k} = {v:.6g} ", src, count=1, flags=re.M)
+        glb = d / f"f{i:03d}.glb"
+        rows.append({"url": f"/file/build/anim/{d.name}/{glb.name}", "values": {k: round(v, 4) for k, v in vals.items()}})
+        if not glb.exists():
+            sf = d / f"f{i:03d}.sculta"
+            sf.write_text(src, encoding="utf-8")
+            jobs.append(POOL.submit(run_sculta, sf, glb, DESIGNS, True))
+    errors = [r["error"] for r in (j.result() for j in jobs) if not r["ok"]]
+    if errors:
+        raise RuntimeError("Bazı kareler derlenemedi: " + errors[0][:600])
+    return {"design": name, "key": key, "frames": rows, "tracks": tracks, "easing": easing}
 
 
 def git(*args, check=False) -> str:
@@ -566,6 +636,27 @@ def t_eval_js(a):
     return {"result": hub.call("eval", {"code": a["code"]}, timeout=60)}
 
 
+def t_animate(a):
+    p = {k: a[k] for k in ("action", "design", "tracks", "frames", "easing", "fps", "loop", "t", "seconds") if k in a}
+    if a.get("preset"):
+        name = a.get("design") or current_design()
+        pr = next((x for x in design_anims(name) if x["param"] == a["preset"]), None)
+        if not pr:
+            raise ValueError(f"{name} betiğinde '# @anim {a['preset']} ...' satırı yok; var olanlar: {[x['param'] for x in design_anims(name)]}")
+        p.setdefault("tracks", [{"param": pr["param"], "from": pr["from"], "to": pr["to"]}])
+        p.setdefault("seconds", pr["seconds"]); p.setdefault("easing", pr["easing"]); p["design"] = name
+    if "param" in a:
+        p["tracks"] = [{"param": a["param"], "from": a.get("from", 0), "to": a.get("to", 90)}]
+    if p.get("tracks") and not p.get("design"):
+        p["design"] = current_design()
+    return hub.call("anim", _vp(a, p), timeout=120)
+
+
+def t_get_params(a):
+    name = _design_arg(a)
+    return {"design": name, "params": design_params(name), "anim_presets": design_anims(name)}
+
+
 def t_rebuild(a):
     name = _design_arg(a)
     st = builds.build(name)
@@ -643,6 +734,18 @@ TOOLS = [
      "Escape hatch: run async JavaScript in the viewer page with (app, THREE, vp, helpers{toS,fromS}); return a JSON-able value. "
      "app.viewports[i] has scene, camera, controls, model, measures. Use for anything the other tools cannot do.",
      {"code": {"type": "string"}}),
+    ("get_params", t_get_params, "Numeric top-level parameters of a design script (name, value, comment); these can be animated.", {"design": DES}),
+    ("animate", t_animate,
+     "Show motion in the viewer by sweeping script parameters: the server builds one model per frame (eased) and the viewer plays them. "
+     "Easiest: preset=<param> uses the script's '# @anim <param> <from> <to> <sec>s <easing>' line. "
+     "Start: tracks=[{param, from, to}, ...] (or param/from/to), frames (default 36), easing smooth|linear|in|out, seconds (one way, default 2), "
+     "loop pingpong|loop|once. Control: action play|pause|stop|seek (t 0..1).",
+     {"design": DES, "preset": {"type": "string", "description": "parameter name of a '# @anim' line in the script"},
+      "param": {"type": "string"}, "from": {"type": "number"}, "to": {"type": "number"},
+      "tracks": {"type": "array", "items": {"type": "object"}}, "frames": {"type": "integer"},
+      "easing": {"type": "string", "enum": ["smooth", "linear", "in", "out"]}, "seconds": {"type": "number"},
+      "loop": {"type": "string", "enum": ["pingpong", "loop", "once"]},
+      "action": {"type": "string", "enum": ["play", "pause", "stop", "seek"]}, "t": {"type": "number"}, "viewport": VP}),
     ("rebuild", t_rebuild, "Rebuild a design now and return the Sculta report (the watcher also rebuilds on save).", {"design": DES}),
 ]
 REQUIRED = {"resolve_note": ["id"], "eval_js": ["code"]}
@@ -761,6 +864,8 @@ class H(BaseHTTPRequestHandler):
                 with hub.lock:
                     gs = [g for g in hub.gestures if g["design"] == q["design"]]
                 return self._send(200, {"gestures": gs})
+            if path == "/api/params":
+                return self._send(200, {"params": design_params(q["design"]), "anims": design_anims(q["design"])})
             if path == "/api/features":
                 return self._send(200, {"features": load_features(q["design"], q.get("rev"))})
             if path.startswith("/file/"):
@@ -812,6 +917,8 @@ class H(BaseHTTPRequestHandler):
                 hub.selection = {**hub.selection, **body}
                 hub.event({"type": "pick", **{k: body.get(k) for k in ("design", "viewport", "pick")}})
                 return self._send(200, {"ok": True})
+            if path == "/api/anim":
+                return self._send(200, build_animation(body["design"], body["tracks"], body.get("frames", 36), body.get("easing", "smooth")))
             if path == "/api/gesture":
                 with hub.lock:
                     old = next((g for g in hub.gestures if g["id"] == body.get("id")), None)

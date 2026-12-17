@@ -119,6 +119,8 @@ function measureEntities(sel) {
   return out(`≈ ${f2(near.d)} mm`, near.a, near.b);
 }
 
+// Render at least 1.5x the CSS size (supersampling on 1x screens), at most 2x.
+const PIXEL_RATIO = Math.min(2, Math.max(window.devicePixelRatio || 1, 1.5));
 const loader = new GLTFLoader();
 const VIEWS = { iso: [1, -1, 0.8], front: [0, -1, 0], back: [0, 1, 0], right: [1, 0, 0], left: [-1, 0, 0], top: [0, 0, 1], bottom: [0, 0, -1] };
 const PALETTE = [0x4e79a7, 0xf28e2b, 0x59a14f, 0xe15759, 0x76b7b2, 0xedc948, 0xb07aa1, 0xff9da7, 0x9c755f, 0xbab0ac];
@@ -143,7 +145,7 @@ class Viewport {
     this.el.append(this.canvas, this.labelsEl, this.head, this.errEl, this.hint);
 
     const R = this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, preserveDrawingBuffer: true });
-    R.setPixelRatio(window.devicePixelRatio); R.localClippingEnabled = true;
+    R.setPixelRatio(PIXEL_RATIO); R.localClippingEnabled = true;
     R.toneMapping = THREE.ACESFilmicToneMapping; R.toneMappingExposure = 0.8;
     R.shadowMap.type = THREE.PCFSoftShadowMap;
     const sc = this.scene = new THREE.Scene();
@@ -196,6 +198,7 @@ class Viewport {
     });
     this.canvas.addEventListener('pointerup', () => { if (this.stroke && this.stroke.kind === 'çizim') this.endStroke(); });
     this.canvas.addEventListener('pointerleave', () => { if (this.stroke?.kind === 'lazer') this.endStroke(); api('/api/pointer', { design: this.design, viewport: this.idx, point: null }); });
+    this.anim = null; this.makeAnimBar();
     new ResizeObserver(() => this.resize()).observe(this.el);
   }
 
@@ -220,6 +223,7 @@ class Viewport {
   // ---------------------------------------------------------------- loading
   async open(design, rev = '', { keepCamera } = {}) {
     const changed = design !== this.design;
+    if (changed && this.anim) this.stopAnim();
     this.design = design; this.rev = rev || ''; this.pending = [];
     if (changed) { this.hidden = new Set(); this.measures = this.measures.filter((m) => m.by === 'agent' && m.design === design); this.highlights = []; this.compareRev = null; }
     app.fillDesigns(this);
@@ -255,6 +259,7 @@ class Viewport {
     this.parts.forEach((p) => { p.userData.basePos = p.position.clone(); });
     this.world.add(m);
     this.box.setFromObject(m);
+    if (this.anim) m.visible = false;
     this.size = this.box.getSize(new THREE.Vector3()).length() || 0.1;
     this.persp.near = this.size / 500; this.persp.far = this.size * 200; this.persp.updateProjectionMatrix();
     this.makeGround();
@@ -342,7 +347,7 @@ class Viewport {
         import('three/addons/postprocessing/GTAOPass.js'), import('three/addons/postprocessing/OutputPass.js')]);
       if (this.display.mode !== 'render') return;
       const w = this.el.clientWidth, h = this.el.clientHeight;
-      const c = new EffectComposer(this.renderer);
+      const c = new EffectComposer(this.renderer, new THREE.WebGLRenderTarget(w * PIXEL_RATIO, h * PIXEL_RATIO, { samples: 4, type: THREE.HalfFloatType }));
       c.addPass(new RenderPass(this.scene, this.camera));
       const ao = new GTAOPass(this.scene, this.camera, w, h);
       ao.updateGtaoMaterial({ radius: this.size * 0.06, distanceExponent: 1, thickness: this.size * 0.02, scale: 1 });
@@ -971,9 +976,91 @@ class Viewport {
   }
   render() {
     this.controls.update();
+    this.tickAnim();
     if (this.composer && this.composer.userData.camera === this.camera) this.composer.render();
     else this.renderer.render(this.scene, this.camera);
     this.placeLabels();
+  }
+
+  // ---------------------------------------------------------------- animation (frames built from a parameter sweep)
+  async animCommand(p = {}) {
+    const a = this.anim;
+    if (p.action === 'pause' && !p.tracks) { if (a) a.playing = false; this.syncAnimBar(); return this.animState(); }
+    if (p.action === 'play' && a && !p.tracks) { a.playing = true; a.last = performance.now(); this.syncAnimBar(); return this.animState(); }
+    if (p.action === 'stop') { this.stopAnim(); return { stopped: true }; }
+    if (p.action === 'seek' && a) { a.pos = Math.max(0, Math.min(1, +p.t || 0)); a.playing = false; this.showFrame(); return this.animState(); }
+    if (!p.tracks?.length) throw new Error('tracks (ya da param/from/to) gerekli');
+    const design = p.design || this.design;
+    if (design !== this.design) await this.open(design, '');
+    this.pill.className = 'pill busy'; this.pill.textContent = '🎬 kareler derleniyor…';
+    const r = await api('/api/anim', { design, tracks: p.tracks, frames: p.frames || 36, easing: p.easing || 'smooth' });
+    if (!r.frames) { this.refreshStatus(); throw new Error(r.error || 'animasyon kurulamadı'); }
+    this.pill.textContent = `🎬 ${r.frames.length} kare yükleniyor…`;
+    const scenes = await Promise.all(r.frames.map((f) => loader.loadAsync(f.url).then((g) => g.scene)));
+    this.stopAnim(false);
+    const names = (this.parts || []).map((x) => x.name), on = this.section.axis !== 'none';
+    const group = new THREE.Group();
+    scenes.forEach((sc) => {
+      sc.visible = false;
+      sc.traverse((o) => {
+        if (!o.isMesh) return;
+        let owner = o; for (let q = o; q && q !== sc; q = q.parent) if (q.name) { owner = q; break; }
+        o.castShadow = o.receiveShadow = true;
+        if (this.display.partColors) { o.material = o.material.clone(); o.material.color.set(PALETTE[Math.max(0, names.indexOf(owner.name)) % PALETTE.length]); }
+        o.material.clippingPlanes = on ? [this.clip] : null;
+        if (this.hidden.has(owner.name)) o.visible = false;
+      });
+      group.add(sc);
+    });
+    this.world.add(group); if (this.model) this.model.visible = false;
+    this.anim = { group, scenes, frames: r.frames, tracks: r.tracks, pos: 0, dir: 1, playing: p.action !== 'pause',
+      seconds: p.seconds || 2, loop: p.loop || 'pingpong', last: performance.now(), idx: -1 };
+    this.animBar.hidden = false; this.syncAnimBar(); this.showFrame(); this.refreshStatus();
+    app.pushState();
+    return this.animState();
+  }
+  stopAnim(showModel = true) {
+    const a = this.anim; if (!a) return;
+    this.world.remove(a.group); disposeTree(a.group); this.anim = null;
+    if (showModel && this.model) this.model.visible = true;
+    this.animBar.hidden = true; app.pushState();
+  }
+  animState() { const a = this.anim; return a && { frames: a.frames.length, pos: +a.pos.toFixed(3), playing: a.playing, values: a.frames[a.idx]?.values, seconds: a.seconds, loop: a.loop }; }
+  tickAnim() {
+    const a = this.anim; if (!a) return;
+    if (a.playing) {
+      const now = performance.now(), dt = (now - a.last) / 1000; a.last = now;
+      a.pos += a.dir * dt / a.seconds;
+      if (a.pos > 1) { if (a.loop === 'pingpong') { a.pos = 2 - a.pos; a.dir = -1; } else if (a.loop === 'loop') a.pos -= 1; else { a.pos = 1; a.playing = false; } }
+      if (a.pos < 0) { if (a.loop === 'pingpong') { a.pos = -a.pos; a.dir = 1; } else a.pos = 0; }
+    }
+    this.showFrame();
+  }
+  showFrame() {
+    const a = this.anim; if (!a) return;
+    const i = Math.round(a.pos * (a.scenes.length - 1));
+    if (i !== a.idx) { if (a.idx >= 0) a.scenes[a.idx].visible = false; a.scenes[i].visible = true; a.idx = i; this.syncAnimBar(); }
+  }
+  syncAnimBar() {
+    const a = this.anim; if (!a) return;
+    const b = this.animBar;
+    $('.ap', b).textContent = a.playing ? '⏸' : '▶';
+    if (!this._scrubbing) $('.as', b).value = Math.round(a.pos * 1000);
+    $('.al', b).textContent = Object.entries(a.frames[Math.max(0, a.idx)]?.values || {}).map(([k, v]) => `${k} = ${(+v).toFixed(1)}`).join('  ');
+  }
+  makeAnimBar() {
+    const b = this.animBar = el('div', 'animbar', `<button class="ap" title="Oynat / duraklat (Boşluk)">▶</button><input class="as" type="range" min="0" max="1000" value="0"><span class="al"></span>
+      <select class="asp" title="Hız"><option value="4">0.5×</option><option value="2" selected>1×</option><option value="1">2×</option></select>
+      <select class="alp" title="Döngü"><option value="pingpong">ileri-geri</option><option value="loop">döngü</option><option value="once">bir kez</option></select>
+      <button class="ax" title="Hareketi kapat">✕</button>`);
+    b.hidden = true; this.el.appendChild(b);
+    $('.ap', b).onclick = () => { const a = this.anim; if (!a) return; if (!a.playing && a.loop === 'once' && a.pos >= 1) a.pos = 0; a.playing = !a.playing; a.last = performance.now(); this.syncAnimBar(); };
+    const sc = $('.as', b);
+    sc.oninput = () => { const a = this.anim; if (!a) return; this._scrubbing = true; a.playing = false; a.pos = sc.value / 1000; this.showFrame(); this.syncAnimBar(); };
+    sc.onchange = () => { this._scrubbing = false; };
+    $('.asp', b).onchange = (e) => { if (this.anim) this.anim.seconds = +e.target.value; };
+    $('.alp', b).onchange = (e) => { if (this.anim) this.anim.loop = e.target.value; };
+    $('.ax', b).onclick = () => this.stopAnim();
   }
 
   // ---------------------------------------------------------------- parts
@@ -992,13 +1079,14 @@ class Viewport {
   // ---------------------------------------------------------------- screenshot
   snapshot(w, h, withLabels = true) {
     const w0 = this.el.clientWidth, h0 = this.el.clientHeight, pr = this.renderer.getPixelRatio();
-    this.renderer.setPixelRatio(1); this.renderer.setSize(w, h, false);
+    const SS = Math.max(1, Math.min(2, Math.floor(4096 / Math.max(w, h))));  // render 2x and scale down for clean edges
+    this.renderer.setPixelRatio(SS); this.renderer.setSize(w, h, false);
     this.persp.aspect = w / h; this.persp.updateProjectionMatrix();
     const hh = this.ortho.userData.halfH || 0.1; this.ortho.left = -hh * w / h; this.ortho.right = hh * w / h; this.ortho.updateProjectionMatrix();
     this.composer?.setSize(w, h);
     if (this.composer && this.composer.userData.camera === this.camera) this.composer.render(); else this.renderer.render(this.scene, this.camera);
     const out = el('canvas'); out.width = w; out.height = h;
-    const g = out.getContext('2d'); g.drawImage(this.renderer.domElement, 0, 0, w, h);
+    const g = out.getContext('2d'); g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high'; g.drawImage(this.renderer.domElement, 0, 0, w, h);
     if (withLabels) {
       g.font = '13px Segoe UI, sans-serif'; g.textBaseline = 'middle';
       for (const l of this.labels) {
@@ -1018,7 +1106,7 @@ class Viewport {
   summary() {
     return { index: this.idx, design: this.design, rev: this.rev || null, label: this.tag.textContent || null, camera: this.camState(),
       section: this.section, display: this.display, compare: this.compareRev, hidden_parts: [...this.hidden],
-      parts: (this.parts || []).map((p) => p.name), measures: this.measures,
+      parts: (this.parts || []).map((p) => p.name), measures: this.measures, animation: this.animState(),
       model_bbox_mm: this.box.isEmpty() ? null : [toS(this.box.min), toS(this.box.max)].map((p) => p.map((x) => +x.toFixed(2))) };
   }
 }
@@ -1247,6 +1335,32 @@ function sectionFromUI() {
 $('#secAxis').onchange = sectionFromUI; $('#secOff').oninput = sectionFromUI;
 $('#secFlip').onclick = () => { app.active.section.flip = !app.active.section.flip; sectionFromUI(); };
 $('#compare').onchange = (e) => app.active.setCompare(e.target.value);
+$('#animBtn').onclick = async () => {
+  const pop = $('#animPop'), v = app.active;
+  if (!pop.hidden) { pop.hidden = true; return; }
+  const r = await api(`/api/params?design=${encodeURIComponent(v.design)}`), ps = r.params || [], presets = r.anims || [];
+  if (!ps.length) { pop.innerHTML = '<div class="muted">Bu betikte sayısal üst düzey parametre yok (ör. <code>open_deg = 0</code>).</div>'; pop.hidden = false; return; }
+  const guess = (p) => (/deg|açı|aci|angle/i.test(p.name) ? 90 : p.value === 0 ? 1 : p.value * 2);
+  pop.innerHTML = `<div class="row"><b>Hareket</b> <span class="muted">${esc(v.design)}</span></div>
+    ${presets.length ? `<div class="row">${presets.map((a, i) => `<button class="apPre" data-i="${i}" title="${esc(`${a.from} → ${a.to}, ${a.seconds} s, ${a.easing}`)}">▶ ${esc(a.param)}</button>`).join('')}<span class="muted">betikteki hazır hareketler</span></div>` : ''}
+    <div class="row">parametre <select id="apParam">${ps.map((p) => `<option value="${esc(p.name)}" data-v="${p.value}">${esc(p.name)} (${p.value})${p.comment ? ' · ' + esc(p.comment) : ''}</option>`).join('')}</select></div>
+    <div class="row">başlangıç <input id="apFrom" type="number" step="any"> bitiş <input id="apTo" type="number" step="any"></div>
+    <div class="row">kare <input id="apFrames" type="number" value="36" min="2" max="120"> süre <input id="apSec" type="number" value="2" step="0.5"> s
+      <select id="apEase"><option value="smooth">yumuşak</option><option value="linear">doğrusal</option></select></div>
+    <div class="row"><button id="apGo" class="primary">▶ Oynat</button> <span class="muted">sunucu her kareyi derler</span></div>`;
+  const setDef = () => { const o = $('#apParam').selectedOptions[0], p = ps.find((x) => x.name === o.value); $('#apFrom').value = p.value; $('#apTo').value = guess(p); };
+  $('#apParam').onchange = setDef; setDef(); pop.hidden = false;
+  pop.querySelectorAll('.apPre').forEach((b) => (b.onclick = async () => {
+    const a = presets[+b.dataset.i]; pop.hidden = true;
+    try { await v.animCommand({ tracks: [{ param: a.param, from: a.from, to: a.to }], seconds: a.seconds, easing: a.easing, frames: Math.max(24, Math.min(90, Math.round(a.seconds * 24))) }); }
+    catch (e) { v.showError(String(e.message || e)); }
+  }));
+  $('#apGo').onclick = async () => {
+    pop.hidden = true;
+    try { await v.animCommand({ tracks: [{ param: $('#apParam').value, from: +$('#apFrom').value, to: +$('#apTo').value }], frames: +$('#apFrames').value, seconds: +$('#apSec').value, easing: $('#apEase').value }); }
+    catch (e) { v.showError(String(e.message || e)); }
+  };
+};
 $('#shot').onclick = () => { const a = el('a'); a.href = screenshotAll({}).png; a.download = `atolye3d-${Date.now()}.png`; a.click(); };
 $('#clearMeas').onclick = () => { app.active.measures = []; app.active.highlights = []; app.active.drawOverlay(); app.refreshSide(); app.pushState(); };
 $('#clearInk').onclick = () => api('/api/gestures/clear', { design: app.active.design });
@@ -1271,7 +1385,8 @@ window.addEventListener('keydown', (e) => {
   const k = keyOf(e), v = app.active;
   if (k === 'l') { if (!e.repeat) { app.laserKey = true; app.viewports.forEach((x) => (x.controls.enabled = false)); } return; }
   if (k === 'escape') { if (v.selection?.length) { v.setSelection([]); return; } app.setMode('look'); }
-  else if (k === 'enter' && v.selection?.length) v.markSelection(); else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
+  else if (k === 'enter' && v.selection?.length) v.markSelection();
+  else if (k === ' ' || e.code === 'Space') { if (v.anim) { e.preventDefault(); $('.ap', v.animBar).click(); } } else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
   else if (k === 'i') app.setMode('point');
   else if (k === 's') { if (app.mode === 'select' || app.mode === 'measure') { const fs = ['auto', 'face', 'edge', 'vertex', 'part']; app.selFilter = fs[(fs.indexOf(app.selFilter) + 1) % fs.length]; $('#sfilter').value = app.selFilter; app.viewports.forEach((x) => { x.hoverGroup.clear(); x._hoverSelKey = null; }); } else app.setMode('select'); }
   else if (k === 'f') v.setView({ fit: true }); else if (k === 'o') $('#ortho').click();
@@ -1332,6 +1447,7 @@ const COMMANDS = {
   },
   clear_annotations: (p) => { const v = app.vp(p); v.measures = v.measures.filter((m) => m.by !== 'agent' && !(p.all)); v.highlights = []; v.drawOverlay(); app.refreshSide(); app.pushState(); return { ok: true }; },
   panel: (p) => app.showPanel(p),
+  anim: (p) => app.vp(p).animCommand(p),
   close_panel: (p) => { (p.id ? [document.getElementById('panel-' + p.id)] : [...document.querySelectorAll('.panel')]).forEach((c) => c?.remove()); return { ok: true }; },
   eval: async (p) => { const r = await new AsyncFunction('app', 'THREE', 'vp', 'helpers', p.code)(app, THREE, app.active, { toS, fromS, dirS, dirFromS }); return r === undefined ? null : JSON.parse(JSON.stringify(r)); },
 };

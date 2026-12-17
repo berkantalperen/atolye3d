@@ -35,6 +35,7 @@ Sadece Python 3 standart kütüphanesi ve Sculta gerekir. three.js tarayıcıda 
 | ✎ İşaretle (I) / L | modelin üstüne çizerek göster: **L** basılıyken fare lazer olur, ya da İşaretle modunda sürükle. Her çizim numaralı bir işaret (✎1, ✎2 …) olarak modelde kalır; Claude yolu, üzerinden geçtiği parça/delik/yüzeyleri ve çevrelenen bölgenin içini okur. "✎2'yi incelt" demen yeterli. |
 | Not (N) | noktaya tıkla, yaz (Ctrl+Enter). Not; nokta, normal, parça, altındaki delik/yüzey, kamera ve git sürümüyle saklanır |
 | Montaj | parça listesi (renk, gizle, "yalnız", tıklayınca vurgula), Renkler (parça başına renk), Patlat kaydırıcısı |
+| 🎬 Hareket | betikteki sayısal bir parametreyi tarayarak (ör. `open_deg` 0→90) hareket gösterir: sunucu her kareyi Sculta ile derler (yumuşak hızlanma), görüntüleyici oynatır. Oynat/duraklat (Boşluk), zaman çubuğu, hız, ileri-geri döngü. Betikte `# @anim open_deg 0 90 2.5s ease-in-out` satırları hazır hareket düğmesi olur. |
 | Görüntü modu (D) | Gölgeli + kenar, Gölgeli, Render (yumuşak gölge + ortam perdelemesi), Tel kafes, X-ray |
 | Kesit | X/Y/Z düzlemi, kaydırıcı ile konum, ⇄ ile yön; kesilen yüzler kırmızı dolu |
 | Sürümler | her görünümde git geçmişinden herhangi bir sürüm; **Karşılaştır** başka bir sürümü turuncu hayalet olarak bindirir |
