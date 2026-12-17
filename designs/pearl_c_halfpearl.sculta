@@ -1,0 +1,107 @@
+units("mm")
+# Pearl C | hollow spindle, dimensions in mm
+edge = 150
+corner = 10
+wall = 4
+window_d = 104
+pearl_d = 110
+skin = 3
+mouth_d = 72
+depth = 38
+case_d = 42
+case_h = 12
+pad_w = 36
+pad_h = 50
+pad_d = 30
+open_deg = 0
+spin_deg = 0
+drawer = 0
+# 0..180 command maps to 0..180 shelf or 90..180 drawer.
+yaw = 90*drawer + open_deg*(1-drawer/2)
+R = pearl_d/2
+M = mouth_d/2
+def install(m) = m | rot(-90*drawer,0,0)
+def turn(m) = m | rot(0,0,yaw) | rot(-90*drawer,0,0)
+def wind(m) = m | rot(0,spin_deg,0) | rot(0,0,yaw) | rot(-90*drawer,0,0)
+def ring(a,b,l,h) = revolve([(a,l),(b,l),(b,h),(a,h),(a,l)],segs=128) | rot(-90,0,0)
+def drum(r,l,h) = cyl(r,h-l,axis=y,segs=112,at=(0,(h+l)/2,0))
+def dark(m) = m | mat("Basalt",color=(0.085,0.093,0.108),metallic=0.22,roughness=0.56) | smooth(32)
+def steel(m) = m | mat("Nickel",color=(0.58,0.61,0.64),metallic=0.82,roughness=0.29) | smooth(32)
+def gold(m) = m | mat("Champagne",color=(0.78,0.60,0.36),metallic=0.72,roughness=0.31) | smooth(32)
+# Rear cap lifts away at the tangent line. Two magnetic key strips.
+_outer = box(edge,edge,edge) | bevel(all,corner,segs=8)
+_inside = box(edge-2*wall,edge-2*wall,edge-2*wall) | bevel(all,corner-wall,segs=8)
+_shell = _outer | cut(_inside)
+_port = revolve([(0,-79),(window_d/2+4,-79),(window_d/2,-74),(window_d/2,-69),(0,-69)],segs=128) | rot(-90,0,0)
+_body = _shell | cut(box(170,30,170,at=(0,80,0))) | cut(_port)
+_lid = _shell | intersect(box(170,30,170,at=(0,80.35,0)))
+_shade = ring(52,54,-71,-58)
+kup = dark(install(_body))
+siper = dark(install(_shade))
+_keys = [box(2,11,22,at=(x,65.5,0)) | bevel(all,0.6,segs=3) for x in [-68.6,68.6]]
+_cap = _lid | add(_keys)
+kapak = dark(install(_cap))
+# Dome lathed in one piece with its rolled equator and drive land.
+def arc(r) = [(r*sin(i*pi/96),-r*cos(i*pi/96)) for i in range(48)]
+_profile = arc(R) + [(R,0),(R-0.45,0.65),(49,0.65),(49,6),(48.5,6.5),(M+2,6.5),(M+1,5.5),(M+1,-1),(R-skin,-1)] + [((R-skin)*sin((47-i)*pi/96),-(R-skin)*cos((47-i)*pi/96)) for i in range(48)]
+_cup = revolve(_profile,segs=128) | rot(-90,0,0) | rot(0,53.130102354,0)
+inci = wind(_cup) | mat("Nacre",color=(0.966,0.949,0.905),roughness=0.24,metallic=0.08) | smooth(38)
+_bin = revolve([(0,6-depth-2),(M+0.8,6-depth-2),(M+1,6-depth),(M+1,5.5),(M,5.5),(M,6-depth),(0,6-depth)],segs=128) | rot(-90,0,0)
+astar = wind(_bin) | mat("Suede",color=(0.33,0.28,0.24),roughness=0.94) | smooth()
+_pad = box(pad_w,pad_d,pad_h,at=(0,-15,0)) | bevel(all,11,segs=8)
+yastik = wind(_pad) | mat("Cashmere",color=(0.69,0.59,0.48),roughness=0.92) | smooth()
+_band = box(19,34,54,at=(0,-15,0)) | bevel(all,7,segs=6) | cut(_pad | scale(1.01,1.01,1.01) | move(0,0.15,0)) | cut(box(25,12,38,at=(0,6,0)))
+_case = drum(case_d/2,0,case_h) | bevel(all,0.5,segs=3) | cut(drum(18,11,14))
+    | add([box(3.6,6,8,at=(x,3,z)) | bevel(all,1,segs=3) for (x,z) in [(-9.7,20),(9.7,20),(-9.7,-20),(9.7,-20)]])
+    | add(cyl(3,3,axis=x,at=(-22,6,0),segs=40))
+_leather = _band | cut(_case | scale(1.012,1.012,1.012) | move(0,-0.15,0))
+kayis = dark(wind(_leather))
+saat = steel(wind(_case))
+kadran = wind(drum(17.95,11,11.4)) | mat("Midnight",color=(0.035,0.105,0.14),roughness=0.32) | smooth()
+_marks = [box(0.85,0.4,2.9,at=(0,11.6,15.4)) | rot(0,i*30,0) for i in range(12)]
+_hands = drum(1.3,11.4,12.3) | add(box(1.35,0.35,10,at=(0,11.6,5)) | rot(0,55,0)) | add(box(0.85,0.28,14,at=(0,12.02,7)) | rot(0,-60,0))
+_chapter = ring(16.6,17.2,11.4,11.8) | add(_marks)
+indeks = gold(wind(_chapter))
+ibre = gold(wind(_hands))
+# Suede bolster grips the pillow at both flanks. Top/bottom scoops for fingers.
+_grip = drum(36,-32,-5) | cut(box(36,32,59,at=(0,-18,0))) | cut(box(80,32,60,at=(0,-18,45))) | cut(box(80,32,60,at=(0,-18,-45)))
+_left = _grip | intersect(box(40,40,40,at=(-20,-18,0)))
+_right = _grip | intersect(box(40,40,40,at=(20,-18,0)))
+sol = wind(_left) | mat("Suede",color=(0.33,0.28,0.24),roughness=0.94) | smooth()
+sag = wind(_right) | mat("Suede",color=(0.33,0.28,0.24),roughness=0.94) | smooth()
+# Annular spindle leaves the centre clear. Bearing cartridge includes both races.
+mil = steel(wind(ring(38,41,6.5,13.5)))
+rulman = steel(turn(ring(41,47,8.5,15)))
+# Rear yoke and motor saddle. Roller contact at (29.4,3.5,-39.2).
+_yoke = ring(39,48,15,19) | add(box(30,4,17,at=(0,17,-49.5))) | add(box(33,4,17,at=(25,17,-43)))
+    | cut(cyl(6,8,axis=y,at=(33,17,-44),segs=64))
+tasiyici = dark(turn(_yoke))
+_fascia = revolve([(38,19),(54,19),(54,20),(53,21),(39,21),(38,20),(38,19)],segs=128) | rot(-90,0,0)
+    | cut(cyl(6.4,6,axis=y,at=(33,20,-44),segs=64))
+cerceve = dark(turn(_fascia))
+fileto = gold(turn(ring(39.3,40.6,21,22.3)))
+_motor = cyl(6,25,axis=y,at=(33,26.5,-44),segs=64)
+sargi_motor = dark(turn(_motor))
+_drive = cyl(6,3.5,axis=y,segs=96) | rot(0,53.130102354-spin_deg*49/6,0) | move(33,3.5,-44)
+teker = dark(turn(_drive))
+_pin = cyl(1.5,8.75,axis=y,segs=40) | rot(0,53.130102354-spin_deg*49/6,0) | move(33,9.625,-44)
+aks = steel(turn(_pin))
+# Direct drive pancake motor, integral thrust bearing, rotating magnetic disc.
+# Flexible power loop around the base hub, limited to +/-200 deg, no slip ring.
+_base = cyl(35,4,at=(0,0,-60),segs=128) | bevel(all,0.6,segs=3)
+tabla = dark(turn(_base))
+gobek = steel(turn(cyl(6,7,at=(0,0,-65.5),segs=64)))
+yatak = steel(install(pipe(12,6,7,at=(0,0,-67.5),segs=64)))
+_stator = pipe(34,12,7,segs=128,at=(0,0,-67.5))
+donus_motor = dark(install(_stator))
+_board = box(43,1.6,23,at=(0,70.2,-41)) | bevel(all,0.5,segs=2)
+pcb = install(_board) | mat("FR4",color=(0.05,0.23,0.19),roughness=0.6)
+cip = dark(install(box(12,2,12,at=(0,68.4,-41))))
+
+# Verification in mm: Sculta clearance(a,b), pose order (open,spin,drawer).
+# (0,0,0), (0,90,0), (0,180,0), (0,270,0), (180,0,0), (0,0,1).
+# Minimum over these poses: inci to kup/kapak >=16, siper >=22.88, cip >=20.95,
+# tabla >=3, rulman 2. mil to tasiyici 1.5. tabla to donus_motor 2, gobek to kup 2.
+# tasiyici to kup >=13, sargi_motor to siper >=19 and cip >=29.5, cerceve to siper >=20.31.
+# inci/teker tangent by design, bearing fits and mounting seats are contact interfaces.
+# The drawer's horizontal axis presents the rim edge-on, not a full circular dome.
