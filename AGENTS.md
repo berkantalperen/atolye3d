@@ -8,10 +8,16 @@ The user looks at the model there, measures, and clicks points to leave notes fo
 - Sculta CLI: `sculta` (on PATH, or the path in `studio/config.local.json`; on this PC
   `C:/Users/berka/Desktop/3d-agent-bench/tools/sculta/target/release/sculta.exe`)
   (language reference: `sculta spec`, topics `sculta spec --topic scene|curves|deform|uv|remesh`).
-- MCP server `atolye3d` (configured in `.mcp.json` for Claude Code and `.codex/config.toml` for Codex):
-  `list_designs`, `open_design`, `get_status`, `get_notes`, `resolve_note`, `get_selection`,
-  `set_view`, `screenshot`, `set_section`, `set_parts`, `show_marker`, `clear_markers`, `rebuild`.
-  It starts the viewer server by itself if it is not running.
+- MCP server `atolye3d` (`.mcp.json` for Claude Code, `.codex/config.toml` for Codex). It starts the viewer
+  server by itself. The viewer is your canvas: use it to show the user things, not only to look.
+  - Look: `set_view`, `screenshot` (all viewports in one image), `set_section`, `set_parts`, `set_display`
+    (shaded / plain / render / wire / xray, part colours, explode), `compare` (ghost of another revision).
+  - Several things at once: `set_layout` with 1-4 viewports (variants, revisions, display modes), `sync` cameras.
+  - Explain: `annotate` (dimension lines, Ø circles, arrows, labels), `show_panel` (markdown card with a table,
+    images, buttons), then `wait_for_user` to get the button the user pressed, a new note or measurement.
+  - Read the model: `get_features` (holes/cylinders with Ø, axis, centre; planar faces), `get_status`.
+  - Read the user: `get_notes`, `resolve_note`, `get_selection` (last click, measurements).
+  - Anything else: `eval_js` runs JavaScript in the viewer (`app`, `THREE`).
 
 ## Conventions
 - Start every script with `units("mm")`; model at real size. All points the tools give or take are
@@ -26,7 +32,9 @@ The user looks at the model there, measures, and clicks points to leave notes fo
 1. `get_notes` (and `get_selection`) to see what the user asked for and where.
 2. Edit `designs/<name>.sculta`. Save; the viewer rebuilds within a second.
 3. `get_status` to confirm the build is OK; `set_view` + `screenshot` to look at the result
-   (use `set_section` to look inside, `show_marker` to point something out to the user).
+   (`set_section` to look inside, `annotate` to point at what changed, `compare` against the previous commit).
+   When there is a real choice (variants, trade-offs), show them with `set_layout` + `show_panel` buttons and
+   `wait_for_user` instead of guessing.
 4. Commit that one change: `git add designs/<name>.sculta designs/<name>.notes.json && git commit -m "<name>: <what changed>"`.
 5. `resolve_note` with a one-line reply for each note you handled.
 

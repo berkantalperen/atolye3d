@@ -1,0 +1,40 @@
+units("mm")
+# Motor montajı: taban plakası + NEMA 17 braketi + motor + mil + M3 vidalar + M8 civatalar
+# --- parametreler (braket motor_braketi ile aynı)
+t = 6
+L = 86
+W = 50
+H = 62
+zc = 36
+tr = 8
+xr = 23
+dm = 9
+xm = 34
+mb = 42.3      # motor gövdesi kenarı
+ml = 40        # motor gövde boyu
+# --- taban plakası
+plaka = box(140, 90, 8, at=(0, -5, -4)) | cut([cyl(3.4, 12, segs=40, at=(sx*xm, yy, -4)) for (sx, yy) in [(-1,-15),(1,-15),(-1,5),(1,5)]])
+    | mat("Eloksal", color=(0.20,0.24,0.30), metallic=0.5, roughness=0.5)
+# --- braket
+_base = box(L, W, t, at=(0, 0, t/2))
+_wall = box(60, t, H, at=(0, W/2 - t/2, H/2))
+_rib = extrude2d([(-t, W/2 - t), (-t, -10), (-50, W/2 - t)], -tr/2, tr/2) | rot(0, 90, 0)
+_pilot = cyl(11, 3*t, segs=96, axis=y, at=(0, W/2 - t/2, zc))
+_m3h = [cyl(1.7, 3*t, segs=32, axis=y, at=(sx*15.5, W/2 - t/2, zc + sz*15.5)) for (sx, sz) in [(-1,-1),(1,-1),(-1,1),(1,1)]]
+_mh = [cyl(dm/2, 3*t, segs=48, at=(sx*xm, yy, t/2)) for (sx, yy) in [(-1,-15),(1,-15),(-1,5),(1,5)]]
+braket = _base | add(_wall) | add(_rib, at=(-xr, 0, 0)) | add(_rib, at=(xr, 0, 0)) | cut(_pilot) | cut(_m3h) | cut(_mh)
+    | mat("Al 6061", color=(0.78,0.80,0.83), metallic=0.6, roughness=0.42) | smooth(30)
+# --- motor (arka yüzde, mil öne doğru)
+_c = 4
+_oct = [(-mb/2+_c, zc-mb/2), (mb/2-_c, zc-mb/2), (mb/2, zc-mb/2+_c), (mb/2, zc+mb/2-_c), (mb/2-_c, zc+mb/2), (-mb/2+_c, zc+mb/2), (-mb/2, zc+mb/2-_c), (-mb/2, zc-mb/2+_c)]
+motor = extrude2d(_oct, -(W/2 + ml), -W/2) | rot(90, 0, 0) | add(cyl(11, 2, segs=96, axis=y, at=(0, W/2 - 1, zc)))
+    | cut([cyl(1.5, 8, segs=24, axis=y, at=(sx*15.5, W/2 + 4, zc + sz*15.5)) for (sx, sz) in [(-1,-1),(1,-1),(-1,1),(1,1)]])
+    | mat("Motor", color=(0.10,0.10,0.11), metallic=0.3, roughness=0.6)
+mil = cyl(2.5, 24, segs=48, axis=y, at=(0, W/2 - 2 - 12, zc)) | mat("Çelik", color=(0.85,0.86,0.88), metallic=0.9, roughness=0.25)
+# --- bağlantı elemanları
+_scr = cyl(2.75, 3, segs=32, axis=y, at=(0, W/2 - t - 1.5, 0)) | add(cyl(1.5, 10, segs=24, axis=y, at=(0, W/2 - t + 5, 0)))
+m3_vidalar = [_scr | move(sx*15.5, 0, zc + sz*15.5) for (sx, sz) in [(-1,-1),(1,-1),(-1,1),(1,1)]]
+    | mat("Vida", color=(0.25,0.26,0.28), metallic=0.8, roughness=0.35)
+_blt = cyl(6.5, 8, segs=48, at=(0, 0, t + 4)) | cut(cyl(3.5, 5, segs=6, at=(0, 0, t + 6))) | add(cyl(3.4, 14, segs=32, at=(0, 0, -1)))
+m8_civatalar = [_blt | move(sx*xm, yy, 0) for (sx, yy) in [(-1,-15),(1,-15),(-1,5),(1,5)]]
+    | mat("Civata", color=(0.25,0.26,0.28), metallic=0.8, roughness=0.35)

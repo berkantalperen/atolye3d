@@ -1,507 +1,885 @@
-// Atölye3D viewer. GLB from Sculta is Y-up in metres; everything shown to people and
-// agents is in the Sculta frame (Z up) in millimetres.
+// Atölye3D viewer. GLB from Sculta is Y-up in metres; everything shown to people and agents
+// is in the Sculta frame (Z up) in millimetres. Several viewports can be open at once; the
+// toolbar and the side panel act on the active one. Agents drive it through server commands.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-const $ = (s) => document.querySelector(s);
-const canvas = $('#c'), stage = $('#stage'), labelsEl = $('#labels');
+const $ = (s, r = document) => r.querySelector(s);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-// ---------- frames
-const toS = (v) => [v.x * 1000, -v.z * 1000, v.y * 1000];                   // gltf m -> sculta mm
-const fromS = (a) => new THREE.Vector3(a[0] / 1000, a[2] / 1000, -a[1] / 1000); // sculta mm -> gltf m
+// ---------- frames and math (S = Sculta frame, mm, Z up)
+const toS = (v) => [v.x * 1000, -v.z * 1000, v.y * 1000];
+const fromS = (a) => new THREE.Vector3(a[0] / 1000, a[2] / 1000, -a[1] / 1000);
 const dirS = (v) => [v.x, -v.z, v.y];
 const dirFromS = (a) => new THREE.Vector3(a[0], a[2], -a[1]);
 const f1 = (x) => (Math.abs(x) < 0.05 ? 0 : x).toFixed(1);
+const f2 = (x) => (Math.abs(x) < 0.005 ? 0 : x).toFixed(2);
 const fmtS = (a) => `(${a.map(f1).join(', ')})`;
-
-// ---------- three setup
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(window.devicePixelRatio);
-renderer.localClippingEnabled = true;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.8;
-const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xeef0f2);
-const pmrem = new THREE.PMREMGenerator(renderer);
-scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f96, 0.6));
-const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(2, 4, 3); scene.add(sun);
-
-const persp = new THREE.PerspectiveCamera(35, 1, 0.0005, 100);
-const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, -100, 100);
-let camera = persp;
-const controls = new OrbitControls(camera, canvas);
-controls.enableDamping = true; controls.dampingFactor = 0.12;
-controls.screenSpacePanning = true;
-
-const world = new THREE.Group(); scene.add(world);       // model
-const overlay = new THREE.Group(); scene.add(overlay);   // notes, measures, markers
-let grid = null;
-
-// ---------- app state
-const S = {
-  design: null, rev: '', version: 0, model: null, box: new THREE.Box3(), size: 0.1,
-  mode: 'look', measure: [], notes: [], showResolved: false, markers: [],
-  section: { axis: 'none', offset: 0, flip: false }, hidden: new Set(), ghost: false,
-};
-const clipPlane = new THREE.Plane(new THREE.Vector3(1, 0, 0), 0);
-let labels = [];   // {el, pos: Vector3 (gltf)}
-
-function resize() {
-  const w = stage.clientWidth, h = stage.clientHeight;
-  renderer.setSize(w, h, false);
-  persp.aspect = w / h; persp.updateProjectionMatrix();
-  setOrthoFrustum();
+const sub = (a, b) => a.map((x, i) => x - b[i]);
+const add = (a, b) => a.map((x, i) => x + b[i]);
+const mul = (a, k) => a.map((x) => x * k);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const len = (a) => Math.hypot(...a);
+const norm = (a) => mul(a, 1 / (len(a) || 1));
+const r3 = (a) => a.map((x) => +x.toFixed(3));
+const uid = () => Math.random().toString(36).slice(2, 9);
+function circumcircle(a, b, c) {
+  const ab = sub(b, a), ac = sub(c, a), n = cross(ab, ac), n2 = dot(n, n);
+  if (n2 < 1e-12) return null;
+  const t = add(mul(cross(n, ab), dot(ac, ac)), mul(cross(ac, n), dot(ab, ab)));
+  const center = add(a, mul(t, 1 / (2 * n2)));
+  return { center, axis: norm(n), r: len(sub(center, a)) };
 }
-function setOrthoFrustum(halfH) {
-  const w = stage.clientWidth, h = stage.clientHeight;
-  if (halfH) ortho.userData.halfH = halfH;
-  const hh = ortho.userData.halfH || 0.1;
-  ortho.left = -hh * w / h; ortho.right = hh * w / h; ortho.top = hh; ortho.bottom = -hh;
-  ortho.updateProjectionMatrix();
-}
-window.addEventListener('resize', resize);
 
-// ---------- model loading
 const loader = new GLTFLoader();
-async function loadModel({ keepCamera = true } = {}) {
-  if (!S.design) return;
-  const url = `/model/${encodeURIComponent(S.design)}.glb?` + (S.rev ? `rev=${S.rev}` : `v=${S.version}-${Date.now()}`);
-  let gltf;
-  try { gltf = await loader.loadAsync(url); }
-  catch (e) { showError(S.rev ? `Bu sürüm derlenemedi: ${e.message || e}` : 'Model henüz derlenmedi.'); return; }
-  if (S.model) { world.remove(S.model); disposeTree(S.model); }
-  S.model = gltf.scene;
-  S.model.traverse((o) => {
-    if (!o.isMesh || o.userData.isCap) return;
-    o.material = o.material.clone();
-    o.userData.part = partName(o);
-    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 32),
-      new THREE.LineBasicMaterial({ color: 0x2a3038, transparent: true, opacity: 0.35 }));
-    edges.userData.isEdge = true; o.add(edges);
-    // Section cap: back faces seen through the cut are drawn flat red, so a cut reads as solid.
-    const cap = new THREE.Mesh(o.geometry, new THREE.MeshBasicMaterial({ color: 0xc8503c, side: THREE.BackSide }));
-    cap.userData.isCap = true; cap.visible = false; o.add(cap);
-  });
-  world.add(S.model);
-  S.box.setFromObject(S.model);
-  S.size = S.box.getSize(new THREE.Vector3()).length() || 0.1;
-  persp.near = S.size / 500; persp.far = S.size * 200; persp.updateProjectionMatrix();
-  makeGrid();
-  buildPartsList();
-  applyMaterials();
-  if (!keepCamera) setView({ view: 'iso', fit: true });
-  drawOverlay();
-  pushState();
-}
-function partName(o) {
-  for (let p = o; p; p = p.parent) if (p.name && p !== S.model) return p.name;
-  return 'model';
-}
-function disposeTree(o) {
-  o.traverse((c) => { c.geometry?.dispose(); (Array.isArray(c.material) ? c.material : [c.material]).forEach((m) => m?.dispose()); });
-}
-function makeGrid() {
-  if (grid) { scene.remove(grid); grid.geometry.dispose(); }
-  const s = S.box.getSize(new THREE.Vector3());
-  const span = Math.max(s.x, s.z) * 1.6;
-  const step = span > 1 ? 0.1 : span > 0.25 ? 0.02 : 0.01;
-  const n = Math.min(200, Math.ceil(span / step / 2) * 2);
-  grid = new THREE.GridHelper(n * step, n, 0xb7bdc4, 0xd5d9de);
-  const c = S.box.getCenter(new THREE.Vector3());
-  grid.position.set(Math.round(c.x / step) * step, S.box.min.y - S.size * 1e-4, Math.round(c.z / step) * step);
-  scene.add(grid);
-}
-function applyMaterials() {
-  const on = S.section.axis !== 'none';
-  S.model?.traverse((o) => {
-    if (o.userData.isEdge) { o.material.clippingPlanes = on ? [clipPlane] : null; return; }
-    if (o.userData.isCap) { o.material.clippingPlanes = [clipPlane]; o.visible = on && !(S.hidden.has(o.parent.userData.part)); return; }
-    if (!o.isMesh) return;
-    const hidden = S.hidden.has(o.userData.part);
-    o.visible = !hidden || S.ghost;
-    const m = o.material;
-    m.clippingPlanes = on ? [clipPlane] : null;
-    m.side = THREE.FrontSide;
-    m.transparent = hidden && S.ghost; m.opacity = hidden && S.ghost ? 0.15 : 1; m.depthWrite = !(hidden && S.ghost);
-    m.needsUpdate = true;
-  });
-}
-
-// ---------- camera
 const VIEWS = { iso: [1, -1, 0.8], front: [0, -1, 0], back: [0, 1, 0], right: [1, 0, 0], left: [-1, 0, 0], top: [0, 0, 1], bottom: [0, 0, -1] };
-function useCamera(isOrtho) {
-  const from = camera, to = isOrtho ? ortho : persp;
-  if (from === to) return;
-  to.position.copy(from.position); to.up.copy(from.up); to.quaternion.copy(from.quaternion);
-  const dist = from.position.distanceTo(controls.target);
-  if (isOrtho) { setOrthoFrustum(dist * Math.tan(THREE.MathUtils.degToRad(persp.fov / 2)) / (from.zoom || 1)); ortho.zoom = 1; ortho.updateProjectionMatrix(); }
-  else { const hh = (ortho.userData.halfH || 0.1) / ortho.zoom; persp.position.copy(controls.target).add(from.position.clone().sub(controls.target).normalize().multiplyScalar(hh / Math.tan(THREE.MathUtils.degToRad(persp.fov / 2)))); }
-  camera = to; controls.object = to; controls.update();
-  $('#ortho').classList.toggle('on', isOrtho);
-}
-function setView(p = {}) {
-  if (p.ortho !== undefined) useCamera(!!p.ortho);
-  const center = S.box.isEmpty() ? new THREE.Vector3() : S.box.getCenter(new THREE.Vector3());
-  const r = S.size / 2 || 0.05;
-  let target = p.target ? fromS(p.target) : (p.view || p.fit ? center : controls.target.clone());
-  let dir, dist;
-  if (p.eye) { const eye = fromS(p.eye); dir = eye.clone().sub(target).normalize(); dist = eye.distanceTo(target); }
-  else if (p.view) { dir = dirFromS(VIEWS[p.view] || VIEWS.iso).normalize(); }
-  else { dir = camera.position.clone().sub(controls.target).normalize(); }
-  if (!dist || p.fit) dist = r / Math.sin(THREE.MathUtils.degToRad(persp.fov / 2)) * 1.08;
-  let up = p.up ? dirFromS(p.up) : new THREE.Vector3(0, 1, 0);
-  if (!p.up && Math.abs(dir.y) > 0.99) up = dirFromS([0, 1, 0]);
-  camera.up.copy(up);
-  controls.target.copy(target);
-  camera.position.copy(target).add(dir.multiplyScalar(dist));
-  if (camera === ortho) { setOrthoFrustum(r * 1.1); ortho.zoom = 1; ortho.updateProjectionMatrix(); }
-  camera.lookAt(target); controls.update();
-  pushState();
-  return camState();
-}
-function camState() {
-  return { eye: toS(camera.position).map((x) => +x.toFixed(2)), target: toS(controls.target).map((x) => +x.toFixed(2)),
-           up: dirS(camera.up).map((x) => +x.toFixed(3)), ortho: camera === ortho };
-}
+const PALETTE = [0x4e79a7, 0xf28e2b, 0x59a14f, 0xe15759, 0x76b7b2, 0xedc948, 0xb07aa1, 0xff9da7, 0x9c755f, 0xbab0ac];
+const COLORS = { user: 0x0b6bcb, agent: 0x8a3ffc, hl: 0xe07000 };
+const TAB = uid();
 
-// ---------- section
-function setSection({ axis = 'none', offset = 0, flip = false } = {}) {
-  S.section = { axis, offset, flip };
-  if (axis !== 'none') {
-    const d = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[axis];
-    const n = dirFromS(d).negate(); let c = offset / 1000;
-    if (flip) { n.negate(); c = -c; }
-    clipPlane.set(n, c);
-  }
-  $('#secAxis').value = axis;
-  if (axis !== 'none' && !S.box.isEmpty()) {
-    const i = { x: 0, y: 1, z: 2 }[axis];
-    const lo = Math.min(toS(S.box.min)[i], toS(S.box.max)[i]), hi = Math.max(toS(S.box.min)[i], toS(S.box.max)[i]);
-    $('#secOff').value = Math.round(((offset - lo) / (hi - lo || 1)) * 1000);
-  }
-  applyMaterials(); pushState();
-  return S.section;
-}
-function sectionFromUI() {
-  const axis = $('#secAxis').value;
-  if (axis === 'none' || S.box.isEmpty()) return setSection({ axis: 'none' });
-  const i = { x: 0, y: 1, z: 2 }[axis];
-  const lo = Math.min(toS(S.box.min)[i], toS(S.box.max)[i]), hi = Math.max(toS(S.box.min)[i], toS(S.box.max)[i]);
-  setSection({ axis, offset: +(lo + (hi - lo) * $('#secOff').value / 1000).toFixed(2), flip: S.section.flip });
-}
-$('#secAxis').onchange = sectionFromUI;
-$('#secOff').oninput = sectionFromUI;
-$('#secFlip').onclick = () => { S.section.flip = !S.section.flip; sectionFromUI(); };
-
-// ---------- picking
-const ray = new THREE.Raycaster();
-function pick(ev) {
-  if (!S.model) return null;
-  const r = canvas.getBoundingClientRect();
-  ray.setFromCamera(new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1), camera);
-  const meshes = []; S.model.traverse((o) => { if (o.isMesh && !o.userData.isCap && o.visible && !(S.hidden.has(o.userData.part))) meshes.push(o); });
-  const on = S.section.axis !== 'none';
-  for (const h of ray.intersectObjects(meshes, false)) {
-    if (on && clipPlane.distanceToPoint(h.point) < 0) continue;
-    const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : new THREE.Vector3();
-    if (n.dot(ray.ray.direction) > 0) n.negate();
-    // Snap to the nearest corner of the hit triangle when it is within 12 px (hold Alt to turn off).
-    let p = h.point.clone(), snapped = false;
-    if (h.face && !ev.altKey) {
-      const pos = h.object.geometry.attributes.position; let best = 12;
-      for (const i of [h.face.a, h.face.b, h.face.c]) {
-        const v = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld);
-        const sp = v.clone().project(camera);
-        const d = Math.hypot((sp.x + 1) / 2 * r.width - (ev.clientX - r.left), (1 - sp.y) / 2 * r.height - (ev.clientY - r.top));
-        if (d < best) { best = d; p = v; snapped = true; }
-      }
-    }
-    return { pos: p, point: toS(p).map((x) => +x.toFixed(3)), normal: dirS(n).map((x) => +x.toFixed(4)), part: h.object.userData.part, snapped };
-  }
-  return null;
-}
-let downAt = null;
-canvas.addEventListener('pointerdown', (e) => { downAt = [e.clientX, e.clientY]; });
-canvas.addEventListener('pointerup', (e) => {
-  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || e.button !== 0) return;
-  const hit = pick(e); downAt = null;
-  if (!hit) return;
-  if (S.mode === 'measure') return addMeasurePoint(hit);
-  if (S.mode === 'note') return openNoteDialog(hit);
-  showSelection(hit);
-  post('/api/pick', { design: S.design, pick: { point: hit.point, normal: hit.normal, part: hit.part } });
-});
-function showSelection(hit) {
-  $('#sel').innerHTML = `nokta ${fmtS(hit.point)} mm<br>normal (${hit.normal.map((x) => x.toFixed(2)).join(', ')})<br>parça <b>${esc(hit.part)}</b>`;
-  setTempMarker(hit.pos);
-}
-let tempMarker = null;
-function setTempMarker(pos) {
-  if (tempMarker) overlay.remove(tempMarker);
-  tempMarker = ball(pos, 0x0b6bcb, 0.7); overlay.add(tempMarker);
-}
-function ball(pos, color, k = 1) {
-  const m = new THREE.Mesh(new THREE.SphereGeometry(S.size * 0.007 * k, 16, 12), new THREE.MeshBasicMaterial({ color, depthTest: false }));
-  m.renderOrder = 10; m.position.copy(pos); return m;
-}
-
-// ---------- measuring
-function addMeasurePoint(hit) {
-  if (S.measure.length >= 2) S.measure = [];
-  S.measure.push(hit);
-  if (S.measure.length === 2) {
-    const [a, b] = S.measure;
-    const d = [0, 1, 2].map((i) => b.point[i] - a.point[i]);
-    const dist = Math.hypot(...d);
-    $('#sel').innerHTML = `A ${fmtS(a.point)}${a.snapped ? ' ⌖' : ''}<br>B ${fmtS(b.point)}${b.snapped ? ' ⌖' : ''}<br><b>mesafe ${dist.toFixed(2)} mm</b><br>dx ${f1(d[0])} dy ${f1(d[1])} dz ${f1(d[2])}`;
-    post('/api/pick', { design: S.design, measure: { a: a.point, b: b.point, distance: +dist.toFixed(3), delta: d.map((x) => +x.toFixed(3)), parts: [a.part, b.part] } });
-  } else {
-    $('#sel').innerHTML = `A ${fmtS(hit.point)}<br><span class="muted">ikinci noktaya tıkla</span>`;
-  }
-  drawOverlay();
-}
-
-// ---------- notes
-const dlg = $('#noteDlg');
-let pendingNote = null;
-function openNoteDialog(hit) {
-  pendingNote = hit; setTempMarker(hit.pos);
-  $('#notePt').textContent = `${fmtS(hit.point)} mm · ${hit.part}`;
-  $('#noteText').value = ''; dlg.showModal(); $('#noteText').focus();
-}
-dlg.addEventListener('close', async () => {
-  const text = $('#noteText').value.trim();
-  if (dlg.returnValue === 'ok' && text && pendingNote) {
-    await post('/api/notes', { design: S.design, text, point: pendingNote.point, normal: pendingNote.normal,
-                               part: pendingNote.part, camera: camState(), rev: S.rev || undefined });
-  }
-  pendingNote = null;
-});
-$('#noteText').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { dlg.returnValue = 'ok'; dlg.close('ok'); } });
-async function loadNotes() {
-  if (!S.design) return;
-  S.notes = (await (await fetch(`/api/notes?design=${encodeURIComponent(S.design)}`)).json()).notes || [];
-  const ol = $('#notes'); ol.innerHTML = '';
-  S.notes.forEach((n, i) => {
-    if (n.status === 'resolved' && !S.showResolved) return;
-    const li = document.createElement('li'); li.value = i + 1;
-    li.className = n.status;
-    li.innerHTML = `<button class="del" title="Sil">✕</button>${esc(n.text)}<div class="meta">${n.part || ''} · ${fmtS(n.point)} · ${n.rev || ''} · ${n.status === 'open' ? 'açık' : 'çözüldü'}</div>` +
-      (n.reply ? `<div class="reply">↳ ${esc(n.reply)}</div>` : '');
-    li.onclick = (e) => {
-      if (e.target.classList.contains('del')) { post('/api/notes/delete', { design: S.design, id: n.id }); return; }
-      if (n.camera) setView({ eye: n.camera.eye, target: n.camera.target, up: n.camera.up });
-    };
-    ol.appendChild(li);
-  });
-  drawOverlay();
-}
-$('#showResolved').onclick = () => { S.showResolved = !S.showResolved; $('#showResolved').classList.toggle('on', S.showResolved); loadNotes(); };
-
-// ---------- overlay (markers + labels)
-function drawOverlay() {
-  overlay.clear(); labelsEl.innerHTML = ''; labels = [];
-  if (tempMarker && S.mode !== 'note') overlay.add(tempMarker);
-  const lbl = (pos, text, cls) => { const el = document.createElement('div'); el.className = 'lbl ' + cls; el.textContent = text; labelsEl.appendChild(el); labels.push({ el, pos }); };
-  S.notes.forEach((n, i) => {
-    if (n.status === 'resolved' && !S.showResolved) return;
-    const p = fromS(n.point);
-    overlay.add(ball(p, n.status === 'open' ? 0xe0a100 : 0x1d8a4e));
-    lbl(p, `${i + 1}. ${n.text.length > 40 ? n.text.slice(0, 38) + '…' : n.text}`, 'note ' + n.status);
-  });
-  S.markers.forEach((m) => { const p = fromS(m.point); overlay.add(ball(p, 0x8a3ffc)); if (m.label) lbl(p, m.label, 'agent'); });
-  if (S.measure.length) {
-    S.measure.forEach((h) => overlay.add(ball(h.pos, 0x0b6bcb)));
-    if (S.measure.length === 2) {
-      const [a, b] = S.measure;
-      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a.pos, b.pos]), new THREE.LineBasicMaterial({ color: 0x0b6bcb, depthTest: false }));
-      line.renderOrder = 11; overlay.add(line);
-      const d = Math.hypot(...[0, 1, 2].map((i) => b.point[i] - a.point[i]));
-      lbl(a.pos.clone().add(b.pos).multiplyScalar(0.5), `${d.toFixed(2)} mm`, 'meas');
-    }
-  }
-}
-function placeLabels() {
-  const w = stage.clientWidth, h = stage.clientHeight;
-  for (const l of labels) {
-    const v = l.pos.clone().project(camera);
-    const vis = v.z < 1 && v.z > -1;
-    l.el.style.display = vis ? '' : 'none';
-    l.el.style.left = ((v.x + 1) / 2) * w + 'px'; l.el.style.top = ((1 - v.y) / 2) * h + 'px';
-  }
-}
-
-// ---------- parts
-function buildPartsList() {
-  const names = new Set(); S.model.traverse((o) => { if (o.isMesh && !o.userData.isCap) names.add(o.userData.part); });
-  const box = $('#parts'); box.innerHTML = '';
-  [...names].sort().forEach((n) => {
-    const l = document.createElement('label');
-    l.innerHTML = `<input type="checkbox" ${S.hidden.has(n) ? '' : 'checked'}> ${esc(n)}`;
-    l.querySelector('input').onchange = (e) => { e.target.checked ? S.hidden.delete(n) : S.hidden.add(n); applyMaterials(); pushState(); };
-    box.appendChild(l);
-  });
-  if (names.size <= 1) box.innerHTML = `<span class="muted">${esc([...names][0] || '')}</span>`;
-}
-function setParts({ visible = null, ghost = false } = {}) {
-  S.ghost = !!ghost; S.hidden = new Set();
-  if (visible) S.model?.traverse((o) => { if (o.isMesh && !o.userData.isCap && !visible.includes(o.userData.part)) S.hidden.add(o.userData.part); });
-  applyMaterials(); buildPartsList(); pushState();
-  return { hidden: [...S.hidden], ghost: S.ghost };
-}
-
-// ---------- designs, revisions, build status
-async function refreshDesigns() {
-  const r = await (await fetch('/api/designs')).json();
-  const sel = $('#design'); sel.innerHTML = '';
-  for (const d of r.designs) {
-    const o = document.createElement('option'); o.value = d.name;
-    o.textContent = d.name + (d.open_notes ? ` (${d.open_notes} not)` : ''); sel.appendChild(o);
-  }
-  return r;
-}
-async function refreshHistory() {
-  const r = await (await fetch(`/api/history?design=${encodeURIComponent(S.design)}`)).json();
-  const sel = $('#rev'); sel.innerHTML = '<option value="">Çalışma kopyası (canlı)</option>';
-  for (const h of r.history) {
-    const o = document.createElement('option'); o.value = h.sha;
-    o.textContent = `${h.short} · ${h.date} · ${h.subject}`.slice(0, 80); sel.appendChild(o);
-  }
-  sel.value = S.rev;
-}
-async function refreshStatus() {
-  const r = await (await fetch(`/api/status?design=${encodeURIComponent(S.design)}`)).json();
-  const b = r.build || {};
-  const pill = $('#build');
-  if (b.ok === undefined) { pill.className = 'pill busy'; pill.textContent = 'derleniyor…'; }
-  else if (b.ok) { pill.className = 'pill ok'; pill.textContent = `✓ derlendi · v${b.version} · ${b.seconds}s · ${b.built_at.slice(11)}`; hideError(); }
-  else { pill.className = 'pill bad'; pill.textContent = '✗ derleme hatası'; showError(b.error); }
-  $('#report').textContent = b.report || b.error || '';
-  S.version = b.version || 0;
-  return b;
-}
-async function openDesign(name, rev = '') {
-  const changed = name !== S.design;
-  S.design = name; S.rev = rev || ''; S.measure = []; S.markers = [];
-  if (changed) { S.hidden = new Set(); history.replaceState(null, '', `?design=${encodeURIComponent(name)}`); }
-  $('#design').value = name;
-  await refreshStatus(); await refreshHistory(); await loadNotes();
-  await loadModel({ keepCamera: !changed && !!S.model });
-  document.title = `${name} · Atölye3D`;
-}
-$('#design').onchange = (e) => openDesign(e.target.value);
-$('#rev').onchange = (e) => openDesign(S.design, e.target.value);
-function showError(t) { const e = $('#err'); e.textContent = t; e.hidden = !t; }
-function hideError() { $('#err').hidden = true; }
-
-// ---------- modes & keys
-function setMode(m) {
-  S.mode = m; if (m !== 'measure') S.measure = [];
-  document.querySelectorAll('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
-  $('#hint').textContent = { look: 'Sol tık: seç · sürükle: döndür · sağ tık: kaydır · tekerlek: yakınlaş · mm, Z yukarı',
-    measure: 'Ölç: iki noktaya tıkla · köşelere yapışır (⌖), Alt ile serbest', note: 'Not: modelde bir noktaya tıkla' }[m];
-  drawOverlay();
-}
-document.querySelectorAll('#modes button').forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
-document.querySelectorAll('#views button[data-view]').forEach((b) => (b.onclick = () => setView({ view: b.dataset.view, fit: true })));
-$('#fit').onclick = () => setView({ fit: true });
-$('#ortho').onclick = () => { useCamera(camera !== ortho); pushState(); };
-window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || dlg.open) return;
-  const k = e.key.toLowerCase();
-  if (k === 'escape') setMode('look'); else if (k === 'm') setMode('measure'); else if (k === 'n') setMode('note');
-  else if (k === 'f') setView({ fit: true }); else if (k === 'o') $('#ortho').click();
-  else if ('1234'.includes(k)) setView({ view: ['iso', 'front', 'right', 'top'][+k - 1], fit: true });
-});
-
-// ---------- server link
-async function post(url, body) {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+async function api(url, body) {
+  const r = body === undefined ? await fetch(url) : await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   return r.json().catch(() => ({}));
 }
-let stateTimer = null;
-function pushState() {
-  clearTimeout(stateTimer);
-  stateTimer = setTimeout(() => post('/api/state', {
-    tab: TAB, design: S.design, rev: S.rev || null, camera: camState(), section: S.section, hidden_parts: [...S.hidden], mode: S.mode,
-    model_bbox_mm: S.box.isEmpty() ? null : [toS(S.box.min), toS(S.box.max)].map((p) => p.map((x) => +x.toFixed(2))),
-  }), 250);
-}
-controls.addEventListener('end', pushState);
-// Agent commands go to the tab the user used last.
-const TAB = Math.random().toString(36).slice(2, 10);
-const touch = () => post('/api/active', { tab: TAB });
-window.addEventListener('focus', touch);
-canvas.addEventListener('pointerdown', touch);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) touch(); });
 
-function screenshot({ width, height, labels: withLabels = true } = {}) {
-  const w0 = stage.clientWidth, h0 = stage.clientHeight;
-  const w = width || w0, h = height || h0;
-  const pr = renderer.getPixelRatio();
-  renderer.setPixelRatio(1); renderer.setSize(w, h, false);
-  persp.aspect = w / h; persp.updateProjectionMatrix();
-  const hh = ortho.userData.halfH || 0.1; ortho.left = -hh * w / h; ortho.right = hh * w / h; ortho.updateProjectionMatrix();
-  renderer.render(scene, camera);
-  const out = document.createElement('canvas'); out.width = w; out.height = h;
-  const g = out.getContext('2d'); g.drawImage(renderer.domElement, 0, 0, w, h);
-  if (withLabels) {
-    g.font = '13px Segoe UI, sans-serif'; g.textBaseline = 'middle';
-    for (const l of labels) {
-      const v = l.pos.clone().project(camera); if (v.z >= 1 || v.z <= -1) continue;
-      const x = ((v.x + 1) / 2) * w, y = ((1 - v.y) / 2) * h - 16, t = l.el.textContent, tw = g.measureText(t).width + 10;
-      g.fillStyle = 'rgba(255,255,255,0.93)'; g.fillRect(x - tw / 2, y - 10, tw, 20);
-      g.strokeStyle = getComputedStyle(l.el).borderColor; g.strokeRect(x - tw / 2, y - 10, tw, 20);
-      g.fillStyle = getComputedStyle(l.el).color; g.fillText(t, x - tw / 2 + 5, y);
+// =====================================================================================
+class Viewport {
+  constructor(idx) {
+    this.idx = idx;
+    this.el = el('div', 'vp');
+    this.head = el('div', 'head');
+    this.selDesign = el('select'); this.selRev = el('select'); this.pill = el('span', 'pill', '…'); this.tag = el('span', 'tag');
+    this.head.append(this.selDesign, this.selRev, this.pill, this.tag);
+    this.canvas = el('canvas'); this.labelsEl = el('div', 'labels'); this.errEl = el('div', 'err'); this.errEl.hidden = true;
+    this.hint = el('div', 'hint');
+    this.el.append(this.canvas, this.labelsEl, this.head, this.errEl, this.hint);
+
+    const R = this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, preserveDrawingBuffer: true });
+    R.setPixelRatio(window.devicePixelRatio); R.localClippingEnabled = true;
+    R.toneMapping = THREE.ACESFilmicToneMapping; R.toneMappingExposure = 0.8;
+    R.shadowMap.type = THREE.PCFSoftShadowMap;
+    const sc = this.scene = new THREE.Scene();
+    sc.background = new THREE.Color(0xeef0f2);
+    this.pmrem = new THREE.PMREMGenerator(R);
+    sc.environment = this.pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.hemi = new THREE.HemisphereLight(0xffffff, 0x8a8f96, 0.6); sc.add(this.hemi);
+    this.sun = new THREE.DirectionalLight(0xffffff, 1.4); this.sun.position.set(2, 4, 3); sc.add(this.sun, this.sun.target);
+    this.ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.22 }));
+    this.ground.rotation.x = -Math.PI / 2; this.ground.receiveShadow = true; this.ground.visible = false; sc.add(this.ground);
+    this.world = new THREE.Group(); this.overlay = new THREE.Group(); sc.add(this.world, this.overlay);
+    this.persp = new THREE.PerspectiveCamera(35, 1, 0.0005, 100);
+    this.ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, -100, 100);
+    this.camera = this.persp;
+    this.controls = new OrbitControls(this.camera, this.canvas);
+    this.controls.enableDamping = true; this.controls.dampingFactor = 0.12; this.controls.screenSpacePanning = true;
+    this.controls.addEventListener('change', () => { if (app.sync && app.active === this && !this.syncing) app.syncFrom(this); });
+    this.controls.addEventListener('end', () => app.pushState());
+    this.clip = new THREE.Plane(new THREE.Vector3(1, 0, 0), 0);
+    this.grid = null; this.model = null; this.ghostObj = null; this.composer = null;
+    this.box = new THREE.Box3(); this.size = 0.1;
+    this.design = null; this.rev = ''; this.version = 0; this.build = {};
+    this.features = { cylinders: [], planes: [] };
+    this.notes = []; this.measures = []; this.highlights = []; this.pending = []; this.labels = [];
+    this.section = { axis: 'none', offset: 0, flip: false };
+    this.hidden = new Set(); this.ghost = false;
+    this.display = { mode: 'shaded', partColors: false, explode: 0 };
+    this.compareRev = null;
+
+    this.selDesign.onchange = () => this.open(this.selDesign.value, '');
+    this.selRev.onchange = () => this.open(this.design, this.selRev.value);
+    let down = null;
+    this.canvas.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; app.setActive(this); app.touch(); });
+    this.canvas.addEventListener('pointerup', (e) => {
+      if (!down || e.button !== 0 || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+      down = null; this.onClick(e);
+    });
+    new ResizeObserver(() => this.resize()).observe(this.el);
+  }
+
+  dispose() { this.renderer.dispose(); this.el.remove(); }
+
+  resize() {
+    const w = this.el.clientWidth, h = this.el.clientHeight;
+    if (!w || !h) return;
+    this.renderer.setSize(w, h, false);
+    this.persp.aspect = w / h; this.persp.updateProjectionMatrix();
+    this.setOrtho();
+    this.composer?.setSize(w, h);
+  }
+  setOrtho(halfH) {
+    const w = this.el.clientWidth || 1, h = this.el.clientHeight || 1;
+    if (halfH) this.ortho.userData.halfH = halfH;
+    const hh = this.ortho.userData.halfH || 0.1;
+    Object.assign(this.ortho, { left: -hh * w / h, right: hh * w / h, top: hh, bottom: -hh });
+    this.ortho.updateProjectionMatrix();
+  }
+
+  // ---------------------------------------------------------------- loading
+  async open(design, rev = '', { keepCamera } = {}) {
+    const changed = design !== this.design;
+    this.design = design; this.rev = rev || ''; this.pending = [];
+    if (changed) { this.hidden = new Set(); this.measures = this.measures.filter((m) => m.by === 'agent' && m.design === design); this.highlights = []; this.compareRev = null; }
+    app.fillDesigns(this);
+    await this.refreshHistory();
+    await Promise.all([this.refreshStatus(), this.loadNotes(), this.loadFeatures()]);
+    await this.load({ keepCamera: keepCamera ?? (!changed && !!this.model) });
+    if (this.compareRev) await this.setCompare(this.compareRev);
+    if (app.active === this) app.refreshSide();
+    app.pushState();
+  }
+  async load({ keepCamera = true } = {}) {
+    if (!this.design) return;
+    const url = `/model/${encodeURIComponent(this.design)}.glb?` + (this.rev ? `rev=${this.rev}` : `v=${this.version}-${Date.now()}`);
+    let gltf;
+    try { gltf = await loader.loadAsync(url); }
+    catch (e) { this.showError(this.rev ? `Bu sürüm derlenemedi: ${e.message || e}` : 'Model henüz derlenmedi.'); return; }
+    if (this.model) { this.world.remove(this.model); disposeTree(this.model); }
+    const m = this.model = gltf.scene;
+    const found = []; m.traverse((o) => { if (o.isMesh) found.push(o); });
+    found.forEach((o) => {
+      o.material = o.material.clone();
+      o.userData.baseColor = o.material.color.clone();
+      o.castShadow = true; o.receiveShadow = true;
+      let owner = o; for (let p = o; p && p !== m; p = p.parent) if (p.name) { owner = p; break; }
+      o.userData.owner = owner; o.userData.part = owner.name || 'model';
+      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 32), new THREE.LineBasicMaterial({ color: 0x2a3038, transparent: true, opacity: 0.35 }));
+      edges.userData.isEdge = true; o.userData.edges = edges; o.add(edges);
+      const cap = new THREE.Mesh(o.geometry, new THREE.MeshBasicMaterial({ color: 0xc8503c, side: THREE.BackSide }));
+      cap.userData.isCap = true; cap.visible = false; o.add(cap);
+    });
+    m.updateMatrixWorld(true);
+    this.parts = [...new Set(this.meshes().map((o) => o.userData.owner))];
+    this.parts.forEach((p) => { p.userData.basePos = p.position.clone(); });
+    this.world.add(m);
+    this.box.setFromObject(m);
+    this.size = this.box.getSize(new THREE.Vector3()).length() || 0.1;
+    this.persp.near = this.size / 500; this.persp.far = this.size * 200; this.persp.updateProjectionMatrix();
+    this.makeGround();
+    this.applyDisplay();
+    if (!keepCamera) this.setView({ view: 'iso', fit: true });
+    this.drawOverlay();
+    if (app.active === this) app.refreshSide();
+  }
+  meshes() { const r = []; this.model?.traverse((o) => { if (o.isMesh && !o.userData.isCap) r.push(o); }); return r; }
+  makeGround() {
+    if (this.grid) { this.scene.remove(this.grid); this.grid.geometry.dispose(); }
+    const s = this.box.getSize(new THREE.Vector3()), c = this.box.getCenter(new THREE.Vector3());
+    const span = Math.max(s.x, s.z) * 1.6;
+    const step = span > 1 ? 0.1 : span > 0.25 ? 0.02 : 0.01;
+    const n = Math.min(200, Math.ceil(span / step / 2) * 2);
+    this.grid = new THREE.GridHelper(n * step, n, 0xb7bdc4, 0xd5d9de);
+    const y0 = this.box.min.y - this.size * 1e-4;
+    this.grid.position.set(Math.round(c.x / step) * step, y0, Math.round(c.z / step) * step);
+    this.scene.add(this.grid);
+    this.ground.position.set(c.x, y0, c.z); this.ground.scale.setScalar(this.size * 6);
+    const sh = this.sun.shadow.camera, r = this.size;
+    Object.assign(sh, { left: -r, right: r, top: r, bottom: -r, near: r * 0.01, far: r * 10 }); sh.updateProjectionMatrix();
+    this.sun.position.copy(c).add(new THREE.Vector3(0.6, 1.4, 0.9).multiplyScalar(r * 2)); this.sun.target.position.copy(c);
+    this.sun.shadow.mapSize.set(2048, 2048); this.sun.shadow.bias = -0.0005; this.sun.shadow.normalBias = r * 0.002;
+  }
+  async refreshStatus() {
+    const r = await api(`/api/status?design=${encodeURIComponent(this.design)}`);
+    const b = this.build = r.build || {};
+    if (b.ok === undefined) { this.pill.className = 'pill busy'; this.pill.textContent = 'derleniyor…'; }
+    else if (b.ok) { this.pill.className = 'pill ok'; this.pill.textContent = `✓ v${b.version} · ${b.built_at.slice(11)}`; this.showError(''); }
+    else { this.pill.className = 'pill bad'; this.pill.textContent = '✗ derleme hatası'; this.showError(b.error); }
+    this.version = b.version || 0;
+  }
+  async refreshHistory() {
+    const r = await api(`/api/history?design=${encodeURIComponent(this.design)}`);
+    this.history = r.history || [];
+    if (this.rev) { const full = this.history.find((h) => h.sha.startsWith(this.rev)); if (full) this.rev = full.sha; }
+    this.selRev.innerHTML = '<option value="">Çalışma kopyası (canlı)</option>' +
+      this.history.map((h) => `<option value="${h.sha}">${esc(`${h.short} · ${h.date.slice(5)} · ${h.subject}`.slice(0, 70))}</option>`).join('');
+    this.selRev.value = this.rev;
+    if (app.active === this) app.fillCompare();
+  }
+  async loadFeatures() {
+    const r = await api(`/api/features?design=${encodeURIComponent(this.design)}` + (this.rev ? `&rev=${this.rev}` : ''));
+    this.features = r.features || { cylinders: [], planes: [] };
+  }
+  async loadNotes() {
+    this.notes = (await api(`/api/notes?design=${encodeURIComponent(this.design)}`)).notes || [];
+    this.drawOverlay();
+    if (app.active === this) app.refreshSide();
+  }
+  showError(t) { this.errEl.textContent = t || ''; this.errEl.hidden = !t; }
+
+  // ---------------------------------------------------------------- display
+  applyDisplay() {
+    const { mode, partColors } = this.display, on = this.section.axis !== 'none';
+    const render = mode === 'render';
+    this.renderer.shadowMap.enabled = render; this.ground.visible = render;
+    if (this.grid) this.grid.visible = !render;
+    this.scene.background.set(render ? 0xf4f5f7 : 0xeef0f2);
+    this.sun.castShadow = render; this.sun.intensity = render ? 2.2 : 1.4; this.hemi.intensity = render ? 0.35 : 0.6;
+    this.renderer.toneMappingExposure = render ? 0.95 : 0.8;
+    const owners = this.parts || [];
+    this.meshes().forEach((o) => {
+      const hidden = this.hidden.has(o.userData.part), m = o.material;
+      o.visible = !hidden || this.ghost;
+      m.clippingPlanes = on ? [this.clip] : null;
+      m.wireframe = mode === 'wire';
+      const xray = mode === 'xray', ghost = hidden && this.ghost;
+      m.transparent = xray || ghost; m.opacity = ghost ? 0.12 : xray ? 0.28 : 1; m.depthWrite = !(xray || ghost);
+      m.color.copy(partColors ? new THREE.Color(PALETTE[owners.indexOf(o.userData.owner) % PALETTE.length]) : o.userData.baseColor);
+      m.needsUpdate = true;
+      const e = o.userData.edges; e.visible = mode === 'shaded' || mode === 'xray'; e.material.clippingPlanes = on ? [this.clip] : null;
+      o.children.forEach((c) => { if (c.userData.isCap) { c.material.clippingPlanes = [this.clip]; c.visible = on && !hidden && mode !== 'wire' && mode !== 'xray'; } });
+    });
+    this.setExplode(this.display.explode, false);
+    if (render) this.ensureComposer(); else this.composer = null;
+  }
+  async ensureComposer() {
+    if (this.composer || this._composerLoading) return;
+    this._composerLoading = true;
+    try {
+      const [{ EffectComposer }, { RenderPass }, { GTAOPass }, { OutputPass }] = await Promise.all([
+        import('three/addons/postprocessing/EffectComposer.js'), import('three/addons/postprocessing/RenderPass.js'),
+        import('three/addons/postprocessing/GTAOPass.js'), import('three/addons/postprocessing/OutputPass.js')]);
+      if (this.display.mode !== 'render') return;
+      const w = this.el.clientWidth, h = this.el.clientHeight;
+      const c = new EffectComposer(this.renderer);
+      c.addPass(new RenderPass(this.scene, this.camera));
+      const ao = new GTAOPass(this.scene, this.camera, w, h);
+      ao.updateGtaoMaterial({ radius: this.size * 0.06, distanceExponent: 1, thickness: this.size * 0.02, scale: 1 });
+      c.addPass(ao); c.addPass(new OutputPass());
+      c.setSize(w, h); c.userData = { camera: this.camera };
+      this.composer = c;
+    } catch (e) { console.warn('AO unavailable', e); }
+    finally { this._composerLoading = false; }
+  }
+  setDisplay(p = {}) {
+    if (p.mode) this.display.mode = p.mode;
+    if (p.part_colors !== undefined) this.display.partColors = !!p.part_colors;
+    if (p.explode !== undefined) this.display.explode = Math.max(0, Math.min(1, +p.explode));
+    this.composer = null;
+    this.applyDisplay();
+    if (app.active === this) app.syncToolbar();
+    app.pushState();
+    return { ...this.display };
+  }
+  setExplode(k, push = true) {
+    this.display.explode = k;
+    if (!this.parts || this.parts.length < 2) return;
+    const c = this.box.getCenter(new THREE.Vector3());
+    this.parts.forEach((p) => {
+      p.position.copy(p.userData.basePos);
+      if (k > 0) {
+        p.updateMatrixWorld(true);
+        const pc = new THREE.Box3().setFromObject(p).getCenter(new THREE.Vector3());
+        const d = pc.sub(c).multiplyScalar(k * 1.2);
+        if (p.parent) { const inv = new THREE.Matrix3().getNormalMatrix(p.parent.matrixWorld).invert(); d.applyMatrix3(inv); }
+        p.position.add(d);
+      }
+    });
+    this.model.updateMatrixWorld(true);
+    if (push) app.pushState();
+  }
+  async setCompare(rev) {
+    if (this.ghostObj) { this.world.remove(this.ghostObj); disposeTree(this.ghostObj); this.ghostObj = null; }
+    this.compareRev = rev || null;
+    if (!rev) { app.pushState(); return { compare: null }; }
+    const url = `/model/${encodeURIComponent(this.design)}.glb?` + (rev === 'live' ? `v=${Date.now()}` : `rev=${rev}`);
+    const g = (await loader.loadAsync(url)).scene;
+    g.traverse((o) => {
+      if (!o.isMesh) return;
+      o.material = new THREE.MeshBasicMaterial({ color: 0xe8590c, transparent: true, opacity: 0.18, depthWrite: false });
+      o.add(new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 32), new THREE.LineBasicMaterial({ color: 0xe8590c, transparent: true, opacity: 0.8 })));
+    });
+    this.ghostObj = g; this.world.add(g);
+    app.pushState();
+    return { compare: rev };
+  }
+
+  // ---------------------------------------------------------------- camera
+  useCamera(isOrtho) {
+    const from = this.camera, to = isOrtho ? this.ortho : this.persp, t = this.controls.target;
+    if (from === to) return;
+    to.position.copy(from.position); to.up.copy(from.up); to.quaternion.copy(from.quaternion);
+    const fov = THREE.MathUtils.degToRad(this.persp.fov / 2);
+    if (isOrtho) { this.setOrtho(from.position.distanceTo(t) * Math.tan(fov)); this.ortho.zoom = 1; this.ortho.updateProjectionMatrix(); }
+    else { const hh = (this.ortho.userData.halfH || 0.1) / this.ortho.zoom; this.persp.position.copy(t).add(from.position.clone().sub(t).normalize().multiplyScalar(hh / Math.tan(fov))); }
+    this.camera = to; this.controls.object = to; this.controls.update();
+    this.composer = null; if (this.display.mode === 'render') this.ensureComposer();
+    if (app.active === this) app.syncToolbar();
+  }
+  setView(p = {}) {
+    if (p.ortho !== undefined) this.useCamera(!!p.ortho);
+    const center = this.box.isEmpty() ? new THREE.Vector3() : this.box.getCenter(new THREE.Vector3());
+    const r = this.size / 2 || 0.05, fov = THREE.MathUtils.degToRad(this.persp.fov / 2);
+    const target = p.target ? fromS(p.target) : (p.view || p.fit ? center : this.controls.target.clone());
+    let dir, dist;
+    if (p.eye) { const eye = fromS(p.eye); dir = eye.clone().sub(target).normalize(); dist = eye.distanceTo(target); }
+    else if (p.view) dir = dirFromS(VIEWS[p.view] || VIEWS.iso).normalize();
+    else dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    if (!dist || p.fit) dist = r / Math.sin(fov) * 1.08;
+    if (p.zoom) dist /= p.zoom;
+    let up = p.up ? dirFromS(p.up) : new THREE.Vector3(0, 1, 0);
+    if (!p.up && Math.abs(dir.y) > 0.99) up = dirFromS([0, 1, 0]);
+    this.camera.up.copy(up); this.controls.target.copy(target);
+    this.camera.position.copy(target).add(dir.multiplyScalar(dist));
+    if (this.camera === this.ortho) { this.setOrtho(dist * Math.tan(fov)); this.ortho.zoom = 1; this.ortho.updateProjectionMatrix(); }
+    this.camera.lookAt(target); this.controls.update();
+    if (app.sync && app.active === this) app.syncFrom(this);
+    app.pushState();
+    return this.camState();
+  }
+  camState() {
+    return { eye: r3(toS(this.camera.position)), target: r3(toS(this.controls.target)), up: dirS(this.camera.up).map((x) => +x.toFixed(3)), ortho: this.camera === this.ortho };
+  }
+  copyCameraFrom(o) {
+    this.syncing = true;
+    if ((o.camera === o.ortho) !== (this.camera === this.ortho)) this.useCamera(o.camera === o.ortho);
+    this.camera.position.copy(o.camera.position); this.camera.up.copy(o.camera.up); this.controls.target.copy(o.controls.target);
+    if (this.camera === this.ortho) { this.setOrtho(o.ortho.userData.halfH); this.ortho.zoom = o.ortho.zoom; this.ortho.updateProjectionMatrix(); }
+    this.controls.update(); this.syncing = false;
+  }
+
+  // ---------------------------------------------------------------- section
+  axisRange(axis) {
+    const i = { x: 0, y: 1, z: 2 }[axis], a = toS(this.box.min)[i], b = toS(this.box.max)[i];
+    return [Math.min(a, b), Math.max(a, b)];
+  }
+  setSection({ axis = 'none', offset = 0, flip = false } = {}) {
+    this.section = { axis, offset: +offset, flip: !!flip };
+    if (axis !== 'none') {
+      const n = dirFromS({ x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[axis]).negate(); let c = offset / 1000;
+      if (flip) { n.negate(); c = -c; }
+      this.clip.set(n, c);
+    }
+    this.applyDisplay();
+    if (app.active === this) app.syncToolbar();
+    app.pushState();
+    return this.section;
+  }
+
+  // ---------------------------------------------------------------- picking & features
+  pick(ev) {
+    if (!this.model) return null;
+    const r = this.canvas.getBoundingClientRect();
+    const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2(mx / r.width * 2 - 1, -my / r.height * 2 + 1), this.camera);
+    const meshes = this.meshes().filter((o) => o.visible && !this.hidden.has(o.userData.part));
+    const on = this.section.axis !== 'none';
+    const scr = (v) => { const p = v.clone().project(this.camera); return [(p.x + 1) / 2 * r.width, (1 - p.y) / 2 * r.height]; };
+    for (const h of ray.intersectObjects(meshes, false)) {
+      if (on && this.clip.distanceToPoint(h.point) < 0) continue;
+      const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : new THREE.Vector3();
+      if (n.dot(ray.ray.direction) > 0) n.negate();
+      let p = h.point.clone(), snap = null;
+      if (h.face && !ev.altKey) {
+        const pos = h.object.geometry.attributes.position; let best = 12;
+        for (const i of [h.face.a, h.face.b, h.face.c]) {
+          const v = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld);
+          const s = scr(v), d = Math.hypot(s[0] - mx, s[1] - my);
+          if (d < best) { best = d; p = v; snap = 'köşe'; }
+        }
+        if (!snap) { // nearest point on a feature edge within 8 px
+          const eg = h.object.userData.edges.geometry.attributes.position; best = 8;
+          const A = new THREE.Vector3(), B = new THREE.Vector3();
+          for (let i = 0; i < eg.count; i += 2) {
+            A.fromBufferAttribute(eg, i).applyMatrix4(h.object.matrixWorld); B.fromBufferAttribute(eg, i + 1).applyMatrix4(h.object.matrixWorld);
+            if (A.distanceTo(h.point) > this.size * 0.3 && B.distanceTo(h.point) > this.size * 0.3) continue;
+            const a = scr(A), b = scr(B), dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1;
+            const t = Math.max(0, Math.min(1, ((mx - a[0]) * dx + (my - a[1]) * dy) / L2));
+            const d = Math.hypot(a[0] + t * dx - mx, a[1] + t * dy - my);
+            if (d < best) { best = d; p = A.clone().lerp(B, t); snap = 'kenar'; }
+          }
+        }
+      }
+      const owner = h.object.userData.owner, off = owner.position.clone().sub(owner.userData.basePos);
+      if (owner.parent) off.applyMatrix3(new THREE.Matrix3().getNormalMatrix(owner.parent.matrixWorld));
+      const point = r3(toS(p.clone().sub(off))), normal = dirS(n).map((x) => +x.toFixed(4));
+      return { point, normal, part: h.object.userData.part, snap, feature: this.featureAt(point, normal) };
+    }
+    return null;
+  }
+  featureAt(p, n) {
+    for (const c of this.features.cylinders || []) {
+      const v = sub(p, c.center), along = dot(v, c.axis), rad = len(sub(v, mul(c.axis, along)));
+      if (Math.abs(rad - c.radius) < Math.max(0.25, 0.03 * c.radius) && Math.abs(along) <= c.height / 2 + 0.5)
+        return { type: 'cylinder', kind: c.kind, diameter: c.diameter, radius: c.radius, axis: c.axis, center: c.center, height: c.height, arc_deg: c.arc_deg, at: add(c.center, mul(c.axis, along)) };
+    }
+    for (const q of this.features.planes || []) {
+      if (dot(q.normal, n) > 0.995 && Math.abs(dot(q.normal, p) - q.offset) < 0.05 &&
+          p.every((x, i) => x >= q.bbox_min[i] - 0.5 && x <= q.bbox_max[i] + 0.5))
+        return { type: 'plane', orientation: q.orientation, offset: q.offset, normal: q.normal, area: q.area };
+    }
+    return null;
+  }
+  describe(hit) {
+    const f = hit.feature;
+    let s = `nokta ${fmtS(hit.point)} mm${hit.snap ? ` · ${hit.snap}e yapıştı` : ''}<br>normal (${hit.normal.map((x) => x.toFixed(2)).join(', ')})<br>parça <b>${esc(hit.part)}</b>`;
+    if (f?.type === 'cylinder') s += `<br><b>Ø${f2(f.diameter)} ${f.kind === 'bore' ? 'delik' : 'silindir'}</b> · eksen (${f.axis.map((x) => x.toFixed(2)).join(', ')}) · boy ${f1(f.height)}${f.arc_deg < 359 ? ` · yay ${Math.round(f.arc_deg)}°` : ''}`;
+    if (f?.type === 'plane') s += `<br>düzlem ${f.orientation} · ${f1(f.offset)} mm · alan ${f1(f.area)} mm²`;
+    return s;
+  }
+
+  onClick(e) {
+    const hit = this.pick(e);
+    if (!hit) return;
+    app.lastHit = hit;
+    if (app.mode === 'note') return app.openNote(this, hit);
+    if (app.mode === 'measure') return this.measureClick(hit);
+    $('#sel').innerHTML = this.describe(hit);
+    this.pending = [hit]; this.drawOverlay();
+    api('/api/pick', { design: this.design, viewport: this.idx, pick: hit });
+  }
+
+  // ---------------------------------------------------------------- measuring
+  measureClick(hit) {
+    const tool = app.mtool;
+    if (tool === 'diam' && this.pending.length === 0 && hit.feature?.type === 'cylinder') {
+      const f = hit.feature;
+      return this.addMeasure({ type: 'circle', center: f.at, axis: f.axis, r: f.radius, text: `Ø${f2(f.diameter)}`, detail: `${f.kind === 'bore' ? 'delik' : 'silindir'}, eksen merkezi ${fmtS(f.center)}, boy ${f1(f.height)} mm` });
+    }
+    this.pending.push(hit);
+    const need = tool === 'diam' ? 3 : 2;
+    if (this.pending.length < need) {
+      $('#sel').innerHTML = this.describe(hit) + `<br><span class="muted">${tool === 'diam' ? `daire için ${need - this.pending.length} nokta daha (kenar üzerinde)` : 'ikinci noktaya tıkla'}</span>`;
+      this.drawOverlay(); return;
+    }
+    const H = this.pending, P = H.map((h) => h.point); this.pending = [];
+    if (tool === 'dist') {
+      const [a, b] = P, d = sub(b, a), dist = len(d), extra = [];
+      const n1 = H[0].normal, n2 = H[1].normal, fa = H[0].feature, fb = H[1].feature;
+      if (Math.abs(dot(n1, n2)) > 0.999) extra.push(`yüzeyler arası (dik) ${f2(Math.abs(dot(d, n1)))} mm`);
+      if (fa?.type === 'cylinder' && fb?.type === 'cylinder' && Math.abs(dot(fa.axis, fb.axis)) > 0.999) {
+        const cc = sub(fb.center, fa.center), perp = sub(cc, mul(fa.axis, dot(cc, fa.axis)));
+        extra.push(`eksenler arası ${f2(len(perp))} mm (Ø${f2(fa.diameter)} ↔ Ø${f2(fb.diameter)})`);
+      }
+      return this.addMeasure({ type: 'dist', a, b, text: `${f2(dist)} mm`, detail: `dx ${f2(d[0])} dy ${f2(d[1])} dz ${f2(d[2])}` + (extra.length ? ' · ' + extra.join(' · ') : '') });
+    }
+    if (tool === 'angle') {
+      const n1 = H[0].normal, n2 = H[1].normal;
+      const th = Math.acos(Math.max(-1, Math.min(1, dot(n1, n2)))) * 180 / Math.PI;
+      return this.addMeasure({ type: 'angle', a: P[0], b: P[1], text: `${f1(180 - th)}°`, detail: `yüzeyler arası ${f1(180 - th)}°, normaller arası ${f1(th)}°` });
+    }
+    const c = circumcircle(P[0], P[1], P[2]);
+    if (!c) { $('#sel').textContent = 'Noktalar aynı doğru üzerinde; daire çıkmadı.'; return; }
+    return this.addMeasure({ type: 'circle', center: r3(c.center), axis: c.axis, r: c.r, text: `Ø${f2(2 * c.r)}`, detail: `3 noktadan daire, R ${f2(c.r)} mm, merkez ${fmtS(c.center)}` });
+  }
+  addMeasure(m, by = 'user') {
+    m = { id: uid(), by, design: this.design, ...m };
+    this.measures.push(m); this.pending = [];
+    if (app.active === this) $('#sel').innerHTML = `<b>${esc(m.text)}</b>${m.detail ? `<br>${esc(m.detail)}` : ''}`;
+    this.drawOverlay(); app.refreshSide(); app.pushState();
+    if (by === 'user') api('/api/event', { type: 'measure', design: this.design, viewport: this.idx, measure: m });
+    return m;
+  }
+
+  // ---------------------------------------------------------------- overlay
+  drawOverlay() {
+    const ov = this.overlay; ov.children.slice().forEach((c) => { ov.remove(c); c.geometry?.dispose(); });
+    this.labelsEl.innerHTML = ''; this.labels = [];
+    const s = this.size;
+    const ball = (pS, color, k = 1) => { const m = new THREE.Mesh(new THREE.SphereGeometry(s * 0.006 * k, 14, 10), new THREE.MeshBasicMaterial({ color, depthTest: false })); m.renderOrder = 10; m.position.copy(fromS(pS)); ov.add(m); };
+    const line = (pts, color) => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts.map(fromS)), new THREE.LineBasicMaterial({ color, depthTest: false })); l.renderOrder = 11; ov.add(l); };
+    const lbl = (pS, text, cls) => { const e = el('div', 'lbl ' + cls); e.textContent = text; this.labelsEl.appendChild(e); this.labels.push({ el: e, pos: fromS(pS) }); };
+    const ring = (c, axis, r, color) => {
+      const u = norm(Math.abs(axis[2]) < 0.9 ? cross(axis, [0, 0, 1]) : cross(axis, [1, 0, 0])), v = cross(axis, u), pts = [];
+      for (let i = 0; i <= 64; i++) { const t = i / 64 * Math.PI * 2; pts.push(add(c, add(mul(u, r * Math.cos(t)), mul(v, r * Math.sin(t))))); }
+      line(pts, color); return add(c, mul(u, r));
+    };
+    const draw = (m, color, cls) => {
+      if (m.type === 'dist' || m.type === 'angle') { ball(m.a, color); ball(m.b, color); if (m.type === 'dist') line([m.a, m.b], color); lbl(mul(add(m.a, m.b), 0.5), m.text, cls); }
+      else if (m.type === 'circle') { const at = ring(m.center, m.axis, m.r, color); ball(m.center, color, 0.6); lbl(at, m.text, cls); }
+      else if (m.type === 'label') { ball(m.point, color); if (m.text) lbl(m.point, m.text, cls); }
+      else if (m.type === 'arrow') {
+        const a = fromS(m.from), b = fromS(m.to), d = b.clone().sub(a), L = d.length();
+        const ar = new THREE.ArrowHelper(d.normalize(), a, L, color, Math.min(L * 0.25, s * 0.05), Math.min(L * 0.12, s * 0.025));
+        ar.traverse((o) => { if (o.material) { o.material.depthTest = false; o.renderOrder = 11; } }); ov.add(ar);
+        if (m.text) lbl(m.from, m.text, cls);
+      } else if (m.type === 'polyline') { line(m.points, color); if (m.text) lbl(m.points[0], m.text, cls); }
+    };
+    this.notes.forEach((n, i) => {
+      if (n.status === 'resolved' && !app.showResolved) return;
+      ball(n.point, n.status === 'open' ? 0xe0a100 : 0x1d8a4e);
+      lbl(n.point, `${i + 1}. ${n.text.length > 40 ? n.text.slice(0, 38) + '…' : n.text}`, 'note ' + n.status);
+    });
+    this.measures.forEach((m) => draw(m, COLORS[m.by] ?? COLORS.user, m.by));
+    this.highlights.forEach((m) => draw(m, COLORS.hl, 'hl'));
+    this.pending.forEach((h) => ball(h.point, COLORS.user, 0.8));
+  }
+  placeLabels() {
+    const w = this.el.clientWidth, h = this.el.clientHeight;
+    for (const l of this.labels) {
+      const v = l.pos.clone().project(this.camera), vis = v.z < 1 && v.z > -1;
+      l.el.style.display = vis ? '' : 'none';
+      l.el.style.left = (v.x + 1) / 2 * w + 'px'; l.el.style.top = (1 - v.y) / 2 * h + 'px';
     }
   }
-  const png = out.toDataURL('image/png');
-  renderer.setPixelRatio(pr); resize();
-  return { png, camera: camState(), design: S.design, rev: S.rev || null, width: w, height: h };
+  render() {
+    this.controls.update();
+    if (this.composer && this.composer.userData.camera === this.camera) this.composer.render();
+    else this.renderer.render(this.scene, this.camera);
+    this.placeLabels();
+  }
+
+  // ---------------------------------------------------------------- parts
+  setParts({ visible = null, ghost = false } = {}) {
+    this.ghost = !!ghost; this.hidden = new Set();
+    if (visible) (this.parts || []).forEach((p) => { if (!visible.includes(p.name)) this.hidden.add(p.name); });
+    this.applyDisplay(); app.refreshSide(); app.pushState();
+    return { hidden: [...this.hidden], ghost: this.ghost };
+  }
+  flashPart(name) {
+    this.meshes().filter((o) => o.userData.part === name).forEach((o) => {
+      o.material.emissive?.set(0x3366ff); setTimeout(() => o.material.emissive?.set(0x000000), 900);
+    });
+  }
+
+  // ---------------------------------------------------------------- screenshot
+  snapshot(w, h, withLabels = true) {
+    const w0 = this.el.clientWidth, h0 = this.el.clientHeight, pr = this.renderer.getPixelRatio();
+    this.renderer.setPixelRatio(1); this.renderer.setSize(w, h, false);
+    this.persp.aspect = w / h; this.persp.updateProjectionMatrix();
+    const hh = this.ortho.userData.halfH || 0.1; this.ortho.left = -hh * w / h; this.ortho.right = hh * w / h; this.ortho.updateProjectionMatrix();
+    this.composer?.setSize(w, h);
+    if (this.composer && this.composer.userData.camera === this.camera) this.composer.render(); else this.renderer.render(this.scene, this.camera);
+    const out = el('canvas'); out.width = w; out.height = h;
+    const g = out.getContext('2d'); g.drawImage(this.renderer.domElement, 0, 0, w, h);
+    if (withLabels) {
+      g.font = '13px Segoe UI, sans-serif'; g.textBaseline = 'middle';
+      for (const l of this.labels) {
+        const v = l.pos.clone().project(this.camera); if (v.z >= 1 || v.z <= -1) continue;
+        const x = (v.x + 1) / 2 * w, y = (1 - v.y) / 2 * h - 16, t = l.el.textContent, tw = g.measureText(t).width + 10, cs = getComputedStyle(l.el);
+        g.fillStyle = 'rgba(255,255,255,0.94)'; g.fillRect(x - tw / 2, y - 10, tw, 20);
+        g.strokeStyle = cs.borderColor; g.strokeRect(x - tw / 2, y - 10, tw, 20);
+        g.fillStyle = cs.color; g.fillText(t, x - tw / 2 + 5, y);
+      }
+    }
+    this.renderer.setPixelRatio(pr); this.resize();
+    if (w0 && h0) this.render();
+    return out;
+  }
+  title() { return `${this.design}${this.rev ? ' @ ' + this.rev.slice(0, 7) : ''}${this.tag.textContent ? ' · ' + this.tag.textContent : ''}`; }
+  summary() {
+    return { index: this.idx, design: this.design, rev: this.rev || null, label: this.tag.textContent || null, camera: this.camState(),
+      section: this.section, display: this.display, compare: this.compareRev, hidden_parts: [...this.hidden],
+      parts: (this.parts || []).map((p) => p.name), measures: this.measures,
+      model_bbox_mm: this.box.isEmpty() ? null : [toS(this.box.min), toS(this.box.max)].map((p) => p.map((x) => +x.toFixed(2))) };
+  }
 }
 
-const COMMANDS = {
-  set_view: (p) => setView(p),
-  screenshot: (p) => screenshot(p),
-  open_design: async (p) => { await refreshDesigns(); await openDesign(p.name, p.rev || ''); return { design: S.design, rev: S.rev || null }; },
-  section: (p) => setSection(p),
-  marker: (p) => { if (p.clear) S.markers = []; S.markers.push({ point: p.point, label: p.label }); drawOverlay(); return { markers: S.markers.length }; },
-  clear_markers: () => { S.markers = []; drawOverlay(); return { markers: 0 }; },
-  parts: (p) => setParts(p),
+function disposeTree(o) { o.traverse((c) => { c.geometry?.dispose(); (Array.isArray(c.material) ? c.material : [c.material]).forEach((m) => m?.dispose()); }); }
+
+// =====================================================================================
+const app = {
+  viewports: [], active: null, layout: 1, sync: false, mode: 'look', mtool: 'dist', showResolved: false, designs: [], lastHit: null,
+  grid: Object.assign($('#grid'), { className: 'l1' }),
+
+  addViewport() { const v = new Viewport(this.viewports.length); this.viewports.push(v); this.grid.appendChild(v.el); v.resize(); return v; },
+  async setLayout(n, configs) {
+    n = Math.max(1, Math.min(4, n));
+    while (this.viewports.length < n) {
+      const v = this.addViewport();
+      const src = this.active || this.viewports[0];
+      if (src?.design && !configs) { await v.open(src.design, src.rev); v.copyCameraFrom(src); }
+    }
+    while (this.viewports.length > n) { const v = this.viewports.pop(); if (this.active === v) this.active = null; v.dispose(); }
+    this.layout = n;
+    this.grid.className = 'l' + n;
+    document.querySelectorAll('#layouts button[data-layout]').forEach((b) => b.classList.toggle('on', +b.dataset.layout === n || (n === 3 && b.dataset.layout === '4')));
+    if (configs) for (let i = 0; i < configs.length && i < n; i++) {
+      const c = configs[i], v = this.viewports[i];
+      if (c.design && (c.design !== v.design || (c.rev || '') !== v.rev)) await v.open(c.design, c.rev || '', { keepCamera: false });
+      v.tag.textContent = c.label || '';
+      if (c.display) v.setDisplay(c.display);
+      if (c.view || c.eye) v.setView({ view: c.view, eye: c.eye, target: c.target, fit: c.fit ?? !c.eye });
+    }
+    if (!this.active) this.setActive(this.viewports[0]);
+    this.viewports.forEach((v) => v.resize());
+    this.pushState();
+    return this.viewports.map((v) => v.summary());
+  },
+  setActive(v) {
+    if (this.active === v) return;
+    this.active = v;
+    this.viewports.forEach((x) => x.el.classList.toggle('active', x === v));
+    this.syncToolbar(); this.fillCompare(); this.refreshSide(); this.pushState();
+  },
+  syncFrom(src) { this.viewports.forEach((v) => { if (v !== src && v.model) v.copyCameraFrom(src); }); },
+  vp(params = {}) { const i = params.viewport; return i == null ? this.active : this.viewports[i] || (() => { throw new Error(`viewport ${i} yok (${this.viewports.length} açık)`); })(); },
+
+  // ---- toolbar & side panel
+  fillDesigns(v) {
+    const opts = this.designs.map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.open_notes ? ` (${d.open_notes} not)` : ''}</option>`).join('');
+    (v ? [v] : this.viewports).forEach((x) => { x.selDesign.innerHTML = opts; if (x.design) x.selDesign.value = x.design; });
+  },
+  fillCompare() {
+    const v = this.active, s = $('#compare'); if (!v) return;
+    s.innerHTML = '<option value="">Karşılaştır: yok</option>' + (v.rev ? '<option value="live">çalışma kopyası</option>' : '') +
+      (v.history || []).filter((h) => h.sha !== v.rev).map((h) => `<option value="${h.sha}">${esc(`${h.short} · ${h.subject}`.slice(0, 50))}</option>`).join('');
+    s.value = v.compareRev || '';
+  },
+  syncToolbar() {
+    const v = this.active; if (!v) return;
+    $('#dmode').value = v.display.mode; $('#pcolors').classList.toggle('on', v.display.partColors);
+    $('#explode').value = Math.round(v.display.explode * 100);
+    $('#ortho').classList.toggle('on', v.camera === v.ortho);
+    $('#secAxis').value = v.section.axis;
+    if (v.section.axis !== 'none' && !v.box.isEmpty()) { const [lo, hi] = v.axisRange(v.section.axis); $('#secOff').value = Math.round((v.section.offset - lo) / (hi - lo || 1) * 1000); }
+    $('#sync').classList.toggle('on', this.sync);
+  },
+  refreshSide() {
+    const v = this.active; if (!v) return;
+    // measures
+    const ml = $('#meas'); ml.innerHTML = '';
+    v.measures.forEach((m) => {
+      const li = el('li', m.by, `<button class="del" title="Sil">✕</button><b>${esc(m.text)}</b>${m.detail ? `<div class="meta">${esc(m.detail)}</div>` : ''}`);
+      li.querySelector('.del').onclick = (e) => { e.stopPropagation(); v.measures = v.measures.filter((x) => x !== m); v.drawOverlay(); this.refreshSide(); this.pushState(); };
+      ml.appendChild(li);
+    });
+    if (!v.measures.length) ml.innerHTML = '<span class="muted">Ölç (M) ile ekle. Çap için deliğin iç yüzüne tıkla.</span>';
+    // notes
+    const ol = $('#notes'); ol.innerHTML = '';
+    v.notes.forEach((n, i) => {
+      if (n.status === 'resolved' && !this.showResolved) return;
+      const li = el('li', n.status, `<button class="del" title="Sil">✕</button>${esc(n.text)}<div class="meta">${esc(n.part || '')} · ${fmtS(n.point)} · ${n.rev || ''} · ${n.status === 'open' ? 'açık' : 'çözüldü'}</div>` + (n.reply ? `<div class="reply">↳ ${esc(n.reply)}</div>` : ''));
+      li.value = i + 1;
+      li.onclick = (e) => {
+        if (e.target.classList.contains('del')) { api('/api/notes/delete', { design: v.design, id: n.id }); return; }
+        if (n.camera) v.setView({ eye: n.camera.eye, target: n.camera.target, up: n.camera.up });
+      };
+      ol.appendChild(li);
+    });
+    // parts
+    const pb = $('#parts'); pb.innerHTML = '';
+    (v.parts || []).forEach((p, i) => {
+      const mesh = v.meshes().find((o) => o.userData.owner === p);
+      const col = v.display.partColors ? PALETTE[i % PALETTE.length] : mesh?.userData.baseColor.getHex() ?? 0xcccccc;
+      const row = el('div', 'part', `<input type="checkbox" ${v.hidden.has(p.name) ? '' : 'checked'}><span class="sw" style="background:#${col.toString(16).padStart(6, '0')}"></span><span class="nm" title="Vurgula">${esc(p.name)}</span><button title="Yalnız bunu göster">yalnız</button>`);
+      row.querySelector('input').onchange = (e) => { e.target.checked ? v.hidden.delete(p.name) : v.hidden.add(p.name); v.applyDisplay(); this.pushState(); };
+      row.querySelector('.nm').onclick = () => v.flashPart(p.name);
+      row.querySelector('button').onclick = () => v.setParts({ visible: v.hidden.size === v.parts.length - 1 && !v.hidden.has(p.name) ? null : [p.name] });
+      pb.appendChild(row);
+    });
+    // features
+    const fb = $('#feats'); fb.innerHTML = '';
+    const groups = {};
+    (v.features.cylinders || []).forEach((c) => { const k = `${c.kind === 'bore' ? 'delik' : 'silindir'} Ø${f2(c.diameter)}`; (groups[k] ||= []).push(c); });
+    Object.entries(groups).sort((a, b) => b[1][0].diameter - a[1][0].diameter).forEach(([k, cs]) => {
+      const on = v.highlights.length && v.highlights[0].key === k;
+      const d = el('div', on ? 'on' : '', `${esc(k)} ×${cs.length} <span class="muted">eksen ${esc(cs[0].axis_label || '')}</span>`);
+      d.onclick = () => { v.highlights = on ? [] : cs.map((c) => ({ key: k, type: 'circle', center: c.center, axis: c.axis, r: c.radius, text: `Ø${f2(c.diameter)}` })); v.drawOverlay(); this.refreshSide(); };
+      fb.appendChild(d);
+    });
+    if (!fb.children.length) fb.innerHTML = '<span class="muted">yok</span>';
+    $('#report').textContent = v.build.report || v.build.error || '';
+  },
+  setMode(m) {
+    this.mode = m; this.viewports.forEach((v) => { v.pending = []; v.drawOverlay(); });
+    document.querySelectorAll('#modes button[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
+    const hint = { look: 'Sol tık: seç · sürükle: döndür · sağ tık: kaydır · tekerlek: yakınlaş · mm, Z yukarı',
+      measure: { dist: 'Mesafe: iki nokta · köşe/kenara yapışır, Alt ile serbest', diam: 'Çap: deliğe/silindire tıkla · ya da kenarda 3 nokta', angle: 'Açı: iki yüzeye tıkla' }[this.mtool],
+      note: 'Not: modelde bir noktaya tıkla' }[m];
+    this.viewports.forEach((v) => (v.hint.textContent = hint));
+  },
+
+  // ---- notes
+  openNote(v, hit) {
+    this.noteTarget = { v, hit }; v.pending = [hit]; v.drawOverlay();
+    $('#notePt').textContent = `${fmtS(hit.point)} mm · ${hit.part}`;
+    $('#noteText').value = ''; $('#noteDlg').showModal(); $('#noteText').focus();
+  },
+
+  // ---- agent panels
+  showPanel(p) {
+    const id = p.id || uid();
+    let card = document.getElementById('panel-' + id);
+    if (!card) { card = el('div', 'panel'); card.id = 'panel-' + id; $('#panels').appendChild(card); }
+    card.style.width = (p.width || 360) + 'px';
+    card.innerHTML = `<div class="ph"><span>${esc(p.title || 'Claude')}</span><button class="x" title="Kapat">✕</button></div><div class="pb"></div>`;
+    $('.pb', card).innerHTML = p.html ?? md(p.markdown ?? p.text ?? '');
+    if (p.buttons?.length) {
+      const f = el('div', 'pf');
+      p.buttons.forEach((b) => {
+        const btn = el('button', b.primary ? 'primary' : '', esc(b.label || b.id));
+        btn.onclick = () => { f.querySelectorAll('button').forEach((x) => x.classList.remove('chosen')); btn.classList.add('chosen');
+          api('/api/event', { type: 'choice', panel: id, button: b.id ?? b.label, label: b.label }); };
+        f.appendChild(btn);
+      });
+      card.appendChild(f);
+    }
+    $('.x', card).onclick = () => { card.remove(); api('/api/event', { type: 'panel_closed', panel: id }); };
+    dragPanel(card);
+    return { panel: id };
+  },
+
+  // ---- state for the server/agent
+  touch() { api('/api/active', { tab: TAB }); },
+  pushState() {
+    clearTimeout(this._st);
+    this._st = setTimeout(() => {
+      const v = this.active; if (!v) return;
+      api('/api/state', { tab: TAB, layout: this.layout, active: v.idx, sync: this.sync, mode: this.mode, design: v.design, rev: v.rev || null,
+        camera: v.camState(), section: v.section, viewports: this.viewports.map((x) => x.summary()),
+        panels: [...document.querySelectorAll('.panel')].map((p) => p.id.slice(6)) });
+    }, 250);
+  },
 };
+window.app = app;
+
+function md(src) {
+  const inline = (s) => esc(s).replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (m, a, u) => `<img alt="${a}" src="${/^(https?:|data:|\/)/.test(u) ? u : '/file/' + u}">`)
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+  const out = []; let list = null, table = null;
+  const flush = () => { if (list) { out.push(`<ul>${list.join('')}</ul>`); list = null; } if (table) { out.push(`<table>${table.join('')}</table>`); table = null; } };
+  for (const line of String(src).split('\n')) {
+    const t = line.trim();
+    if (/^\|.*\|$/.test(t)) { if (/^\|[\s:|-]+\|$/.test(t)) continue; (table ||= []).push('<tr>' + t.slice(1, -1).split('|').map((c) => `<td>${inline(c.trim())}</td>`).join('') + '</tr>'); continue; }
+    if (/^[-*] /.test(t)) { (list ||= []).push(`<li>${inline(t.slice(2))}</li>`); continue; }
+    flush();
+    if (!t) continue;
+    const h = t.match(/^(#{1,3}) (.*)/);
+    out.push(h ? `<h${h[1].length}>${inline(h[2])}</h${h[1].length}>` : `<p>${inline(t)}</p>`);
+  }
+  flush(); return out.join('');
+}
+function dragPanel(card) {
+  const ph = $('.ph', card); let s = null;
+  ph.onpointerdown = (e) => { if (e.target.tagName === 'BUTTON') return; const r = card.getBoundingClientRect(); s = [e.clientX - r.left, e.clientY - r.top]; ph.setPointerCapture(e.pointerId); };
+  ph.onpointermove = (e) => { if (!s) return; const m = $('#main').getBoundingClientRect(); Object.assign(card.style, { position: 'fixed', left: e.clientX - s[0] + 'px', top: e.clientY - s[1] + 'px', right: 'auto' }); };
+  ph.onpointerup = () => { s = null; };
+}
+
+// ---------- toolbar wiring
+document.querySelectorAll('#layouts button[data-layout]').forEach((b) => (b.onclick = () => app.setLayout(+b.dataset.layout)));
+$('#sync').onclick = () => { app.sync = !app.sync; $('#sync').classList.toggle('on', app.sync); if (app.sync) app.syncFrom(app.active); app.pushState(); };
+document.querySelectorAll('#modes button[data-mode]').forEach((b) => (b.onclick = () => app.setMode(b.dataset.mode)));
+$('#mtool').onchange = (e) => { app.mtool = e.target.value; app.setMode('measure'); };
+document.querySelectorAll('#views button[data-view]').forEach((b) => (b.onclick = () => app.active.setView({ view: b.dataset.view, fit: true })));
+$('#fit').onclick = () => app.active.setView({ fit: true });
+$('#ortho').onclick = () => { app.active.useCamera(app.active.camera !== app.active.ortho); app.pushState(); };
+$('#dmode').onchange = (e) => app.active.setDisplay({ mode: e.target.value });
+$('#pcolors').onclick = () => { app.active.setDisplay({ part_colors: !app.active.display.partColors }); app.refreshSide(); };
+$('#explode').oninput = (e) => app.active.setExplode(e.target.value / 100);
+function sectionFromUI() {
+  const v = app.active, axis = $('#secAxis').value;
+  if (axis === 'none' || v.box.isEmpty()) return v.setSection({ axis: 'none' });
+  const [lo, hi] = v.axisRange(axis);
+  v.setSection({ axis, offset: +(lo + (hi - lo) * $('#secOff').value / 1000).toFixed(2), flip: v.section.flip });
+}
+$('#secAxis').onchange = sectionFromUI; $('#secOff').oninput = sectionFromUI;
+$('#secFlip').onclick = () => { app.active.section.flip = !app.active.section.flip; sectionFromUI(); };
+$('#compare').onchange = (e) => app.active.setCompare(e.target.value);
+$('#shot').onclick = () => { const a = el('a'); a.href = screenshotAll({}).png; a.download = `atolye3d-${Date.now()}.png`; a.click(); };
+$('#clearMeas').onclick = () => { app.active.measures = []; app.active.highlights = []; app.active.drawOverlay(); app.refreshSide(); app.pushState(); };
+$('#showResolved').onclick = () => { app.showResolved = !app.showResolved; $('#showResolved').classList.toggle('on', app.showResolved); app.viewports.forEach((v) => v.drawOverlay()); app.refreshSide(); };
+const dlg = $('#noteDlg');
+dlg.addEventListener('close', async () => {
+  const text = $('#noteText').value.trim(), t = app.noteTarget;
+  if (dlg.returnValue === 'ok' && text && t) {
+    await api('/api/notes', { design: t.v.design, text, point: t.hit.point, normal: t.hit.normal, part: t.hit.part, feature: t.hit.feature, camera: t.v.camState(), rev: t.v.rev || undefined });
+  }
+  if (t) { t.v.pending = []; t.v.drawOverlay(); }
+  app.noteTarget = null;
+});
+$('#noteText').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { dlg.returnValue = 'ok'; dlg.close('ok'); } });
+window.addEventListener('keydown', (e) => {
+  if (['TEXTAREA', 'INPUT', 'SELECT'].includes(e.target.tagName) || dlg.open) return;
+  const k = e.key.toLowerCase(), v = app.active;
+  if (k === 'escape') app.setMode('look'); else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
+  else if (k === 'f') v.setView({ fit: true }); else if (k === 'o') $('#ortho').click();
+  else if (k === 'd') { const ms = ['shaded', 'plain', 'render', 'wire', 'xray']; v.setDisplay({ mode: ms[(ms.indexOf(v.display.mode) + 1) % ms.length] }); }
+  else if ('1234'.includes(k)) v.setView({ view: ['iso', 'front', 'right', 'top'][+k - 1], fit: true });
+});
+window.addEventListener('focus', () => app.touch());
+document.addEventListener('visibilitychange', () => { if (!document.hidden) app.touch(); });
+
+// ---------- screenshots
+function screenshotAll({ width, height, labels = true, viewport }) {
+  const vs = viewport != null ? [app.vp({ viewport })] : app.viewports;
+  const box = viewport != null ? vs[0].el : app.grid;
+  const W = width || box.clientWidth, H = height || box.clientHeight;
+  if (vs.length === 1) {
+    const c = vs[0].snapshot(W, H, labels);
+    return { png: c.toDataURL('image/png'), width: W, height: H, viewports: [vs[0].summary()] };
+  }
+  const cols = 2, rows = vs.length > 2 ? 2 : 1, cw = Math.floor(W / cols), ch = Math.floor(H / rows);
+  const out = el('canvas'); out.width = cw * cols; out.height = ch * rows;
+  const g = out.getContext('2d'); g.fillStyle = '#d8dce1'; g.fillRect(0, 0, out.width, out.height);
+  vs.forEach((v, i) => {
+    const x = (i % cols) * cw, y = Math.floor(i / cols) * ch;
+    g.drawImage(v.snapshot(cw - 4, ch - 4, labels), x + 2, y + 2);
+    g.font = '600 13px Segoe UI, sans-serif'; const t = `${i}: ${v.title()}`, tw = g.measureText(t).width + 12;
+    g.fillStyle = 'rgba(255,255,255,0.92)'; g.fillRect(x + 8, y + 8, tw, 22); g.fillStyle = '#1d232a'; g.fillText(t, x + 14, y + 23);
+  });
+  return { png: out.toDataURL('image/png'), width: out.width, height: out.height, viewports: vs.map((v) => v.summary()) };
+}
+
+// ---------- commands from the agent (via server)
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const COMMANDS = {
+  set_view: (p) => app.vp(p).setView(p),
+  screenshot: (p) => screenshotAll(p),
+  open_design: async (p) => { const v = app.vp(p); await refreshDesigns(); await v.open(p.name, p.rev || '', { keepCamera: false }); if (p.label !== undefined) v.tag.textContent = p.label; return v.summary(); },
+  section: (p) => app.vp(p).setSection(p),
+  display: (p) => app.vp(p).setDisplay(p),
+  compare: (p) => app.vp(p).setCompare(p.rev),
+  parts: (p) => app.vp(p).setParts(p),
+  layout: async (p) => { await refreshDesigns(); if (p.sync !== undefined) { app.sync = !!p.sync; } const r = await app.setLayout(p.count || (p.viewports || []).length || 1, p.viewports); app.syncToolbar(); return r; },
+  annotate: (p) => {
+    const v = app.vp(p);
+    if (p.clear) v.measures = v.measures.filter((m) => m.by !== 'agent');
+    const items = p.items || [p];
+    const out = items.map((it) => {
+      const m = { ...it }; delete m.viewport; delete m.clear; delete m.items;
+      if (m.type === 'dist' && !m.text) m.text = `${f2(len(sub(m.b, m.a)))} mm`;
+      if (m.type === 'circle') { m.r = m.r ?? (m.diameter ? m.diameter / 2 : 1); m.axis = norm(m.axis || [0, 0, 1]); if (!m.text) m.text = `Ø${f2(2 * m.r)}`; }
+      return v.addMeasure(m, 'agent');
+    });
+    return { added: out.map((m) => m.id) };
+  },
+  clear_annotations: (p) => { const v = app.vp(p); v.measures = v.measures.filter((m) => m.by !== 'agent' && !(p.all)); v.highlights = []; v.drawOverlay(); app.refreshSide(); app.pushState(); return { ok: true }; },
+  panel: (p) => app.showPanel(p),
+  close_panel: (p) => { (p.id ? [document.getElementById('panel-' + p.id)] : [...document.querySelectorAll('.panel')]).forEach((c) => c?.remove()); return { ok: true }; },
+  eval: async (p) => { const r = await new AsyncFunction('app', 'THREE', 'vp', 'helpers', p.code)(app, THREE, app.active, { toS, fromS, dirS, dirFromS }); return r === undefined ? null : JSON.parse(JSON.stringify(r)); },
+};
+
+async function refreshDesigns() {
+  const r = await api('/api/designs'); app.designs = r.designs || []; app.fillDesigns(); return r;
+}
 function connect() {
   const es = new EventSource('/events?tab=' + TAB);
   es.onmessage = async (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === 'build') {
-      await refreshDesigns(); $('#design').value = S.design;
-      if (m.design !== S.design) return;
-      await refreshStatus();
-      if (m.ok && !S.rev) await loadModel({ keepCamera: true });
-    } else if (m.type === 'notes' && m.design === S.design) {
-      loadNotes(); refreshDesigns().then(() => ($('#design').value = S.design));
+      await refreshDesigns();
+      for (const v of app.viewports) if (v.design === m.design) {
+        await v.refreshStatus();
+        if (m.ok && !v.rev) { await v.loadFeatures(); await v.load({ keepCamera: true }); }
+        if (m.ok && v.compareRev === 'live') v.setCompare('live');
+        if (v === app.active) app.refreshSide();
+      }
+    } else if (m.type === 'notes') {
+      app.viewports.filter((v) => v.design === m.design).forEach((v) => v.loadNotes());
+      refreshDesigns();
     } else if (m.type === 'cmd') {
-      const fn = COMMANDS[m.action];
       let res;
-      try { res = { ok: true, result: await fn(m.params || {}) }; }
+      try { const fn = COMMANDS[m.action]; if (!fn) throw new Error('bilinmeyen komut ' + m.action); res = { ok: true, result: await fn(m.params || {}) }; }
       catch (e) { res = { ok: false, error: String(e.message || e) }; }
-      post('/api/cmd-result', { id: m.id, ...res });
+      api('/api/cmd-result', { id: m.id, ...res });
     }
   };
-  es.onerror = () => { $('#build').className = 'pill bad'; $('#build').textContent = 'sunucu bağlantısı yok'; };
-  es.onopen = () => { if (S.design) refreshStatus(); };
+  es.onopen = () => app.viewports.forEach((v) => v.design && v.refreshStatus());
+  es.onerror = () => app.viewports.forEach((v) => { v.pill.className = 'pill bad'; v.pill.textContent = 'sunucu yok'; });
 }
 
-function esc(s) { return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
-
 // ---------- go
-function loop() { controls.update(); renderer.render(scene, camera); placeLabels(); requestAnimationFrame(loop); }
-resize(); setMode('look'); loop(); connect();
+(function loop() { app.viewports.forEach((v) => v.render()); requestAnimationFrame(loop); })();
 (async () => {
+  const v = app.addViewport(); app.setActive(v); app.setMode('look');
+  connect();
   const r = await refreshDesigns();
   const want = new URLSearchParams(location.search).get('design') || r.current || r.designs[0]?.name;
-  if (want) openDesign(want); else showError('designs/ klasöründe .sculta dosyası yok.');
+  if (want) await v.open(want); else v.showError('designs/ klasöründe .sculta dosyası yok.');
+  app.touch();
 })();

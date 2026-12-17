@@ -127,6 +127,48 @@ def run_sculta(src: Path, out: Path, cwd: Path) -> dict:
 builds = Builds()
 
 
+def _scale(o, k=1000.0):
+    if isinstance(o, list):
+        return [_scale(x, k) for x in o]
+    return round(o * k, 3) if isinstance(o, (int, float)) else o
+
+
+def extract_features(glb: Path) -> dict:
+    """Holes, cylinders and planar faces Sculta finds in a built GLB, converted to mm (Sculta frame)."""
+    p = subprocess.run([SCULTA, "inspect", "--json", str(glb)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=NOWIN)
+    try:
+        f = json.loads(p.stdout)["features"]
+    except Exception:
+        return {"cylinders": [], "planes": [], "error": (p.stderr or p.stdout)[-300:]}
+    L = ("center", "diameter", "radius", "height", "bbox_min", "bbox_max", "centroid", "offset", "span", "size")
+    out = {"size": _scale(f.get("size", [])), "bbox_min": _scale(f.get("bbox_min", [])), "bbox_max": _scale(f.get("bbox_max", [])),
+           "cylinders": [], "planes": []}
+    for c in f.get("cylinders", []):
+        out["cylinders"].append({k: (_scale(v) if k in L else v) for k, v in c.items() if k != "face_count"})
+    for q in f.get("planes", []):
+        d = {k: (_scale(v) if k in L else v) for k, v in q.items() if k != "face_count"}
+        d["area"] = round(q.get("area", 0) * 1e6, 2)
+        d["normal"] = [round(x, 4) for x in d.get("normal", [])]
+        out["planes"].append(d)
+    for c in out["cylinders"]:
+        c["diameter"] = round(c["diameter"], 3); c["radius"] = round(c["radius"], 3)
+    return out
+
+
+def load_features(name: str, rev: str | None = None) -> dict:
+    if rev:
+        glb = rev_glb(name, rev)
+        fj = glb.with_suffix(".features.json")
+    else:
+        glb, fj = BUILD / f"{name}.glb", BUILD / f"{name}.features.json"
+    if not glb.exists():
+        return {"cylinders": [], "planes": []}
+    if not fj.exists() or fj.stat().st_mtime < glb.stat().st_mtime:
+        fj.write_text(json.dumps(extract_features(glb)), encoding="utf-8")
+    return json.loads(fj.read_text(encoding="utf-8"))
+
+
 def git(*args, check=False) -> str:
     p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", creationflags=NOWIN)
@@ -199,6 +241,9 @@ class Hub:
         self.current = CFG.get("default_design")
         self.tabs: dict[str, queue.Queue] = {}  # tab id -> queue
         self.active = None                       # tab the user touched last; commands go there
+        self.events: list[dict] = []             # what the user did in the viewer, newest last
+        self.seq = 0
+        self.cond = threading.Condition()
 
     def add(self, tab=None):
         q = queue.Queue()
@@ -218,6 +263,26 @@ class Hub:
                     del self.tabs[t]
                     if self.active == t:
                         self.active = next(reversed(self.tabs), None)
+
+    def event(self, ev: dict):
+        with self.cond:
+            self.seq += 1
+            ev = {"seq": self.seq, "at": time.strftime("%Y-%m-%d %H:%M:%S"), **ev}
+            self.events = (self.events + [ev])[-100:]
+            self.cond.notify_all()
+
+    def wait_event(self, timeout: float, types=None):
+        with self.cond:
+            start = self.seq
+            end = time.time() + timeout
+            while True:
+                new = [e for e in self.events if e["seq"] > start and (not types or e["type"] in types)]
+                if new:
+                    return {"event": new[0], "more": new[1:]}
+                left = end - time.time()
+                if left <= 0:
+                    return {"event": None, "info": f"{timeout:.0f} s içinde kullanıcıdan bir şey gelmedi."}
+                self.cond.wait(left)
 
     def touch(self, tab):
         with self.lock:
@@ -304,6 +369,12 @@ def _design_arg(args):
     return name
 
 
+def _vp(a, params):
+    if a.get("viewport") is not None:
+        params["viewport"] = a["viewport"]
+    return params
+
+
 def t_list_designs(a):
     return {"designs": designs_list(), "viewer_url": URL, "viewer_tabs": hub.count()}
 
@@ -314,8 +385,7 @@ def t_open_design(a):
     if hub.count() == 0:
         webbrowser.open(URL + f"?design={name}")
         return {"opened": name, "note": "Tarayıcıda yeni viewer sekmesi açıldı."}
-    hub.call("open_design", {"name": name, "rev": a.get("rev")})
-    return {"opened": name, "rev": a.get("rev") or "çalışma kopyası"}
+    return hub.call("open_design", _vp(a, {"name": name, "rev": a.get("rev"), "label": a.get("label")}))
 
 
 def t_get_status(a):
@@ -327,33 +397,35 @@ def t_get_status(a):
             "last_commit": (history(name, 1) or [None])[0]}
 
 
+def t_get_features(a):
+    name = _design_arg(a)
+    f = load_features(name, a.get("rev"))
+    return {"design": name, "rev": a.get("rev"), **f}
+
+
 def t_set_view(a):
-    params = {k: a[k] for k in ("view", "eye", "target", "up", "fit", "ortho") if k in a}
-    return hub.call("set_view", params)
+    return hub.call("set_view", _vp(a, {k: a[k] for k in ("view", "eye", "target", "up", "fit", "ortho", "zoom") if k in a}))
 
 
 def t_screenshot(a):
-    params = {"width": a.get("width"), "height": a.get("height"), "labels": a.get("labels", True)}
+    params = _vp(a, {"width": a.get("width"), "height": a.get("height"), "labels": a.get("labels", True)})
     try:
-        res = hub.call("screenshot", params, timeout=30)
+        res = hub.call("screenshot", params, timeout=40)
         png = base64.b64decode(res["png"].split(",", 1)[1])
         src = "viewer"
     except RuntimeError as e:
-        # No browser: fall back to Sculta's own renderer.
         name = _design_arg(a)
         out = SHOTS / f"{name}-sculta-{int(time.time())}.png"
-        view = a.get("view") or "iso"
-        p = subprocess.run([SCULTA, "render", "--scene", "--view", view, "--size", str(a.get("width") or 800),
+        p = subprocess.run([SCULTA, "render", "--scene", "--view", "iso", "--size", str(a.get("width") or 800),
                             "--out", str(out), str(DESIGNS / f"{name}.sculta")], cwd=DESIGNS,
                            capture_output=True, text=True, creationflags=NOWIN)
         if p.returncode or not out.exists():
             raise RuntimeError(f"{e}; sculta render de başarısız: {p.stderr[-500:]}")
-        png = out.read_bytes()
-        src = f"sculta render ({e})"
-        res = {}
+        png, src, res = out.read_bytes(), f"sculta render ({e})", {}
     path = SHOTS / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
     path.write_bytes(png)
-    meta = {"saved": str(path), "source": src, "camera": res.get("camera"), "design": res.get("design")}
+    meta = {"saved": str(path), "source": src, "viewports": [
+        {k: v.get(k) for k in ("index", "design", "rev", "label", "camera", "display", "section")} for v in res.get("viewports", [])]}
     return [{"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"},
             {"type": "text", "text": json.dumps(meta, ensure_ascii=False)}]
 
@@ -383,24 +455,55 @@ def t_resolve_note(a):
 
 
 def t_get_selection(a):
-    return hub.selection or {"info": "Kullanıcı henüz bir nokta seçmedi veya ölçüm yapmadı."}
+    vps = hub.state.get("viewports") or []
+    return {"last_pick": hub.selection.get("pick"), "last_pick_at": hub.selection.get("at"),
+            "measures": {v.get("index"): v.get("measures") for v in vps if v.get("measures")},
+            "recent_events": hub.events[-10:]}
 
 
-def t_show_marker(a):
-    return hub.call("marker", {"point": a["point"], "label": a.get("label", ""), "clear": a.get("clear", False)})
-
-
-def t_clear_markers(a):
-    return hub.call("clear_markers", {})
+def t_wait_for_user(a):
+    return hub.wait_event(min(float(a.get("timeout", 90)), 110), a.get("types"))
 
 
 def t_set_section(a):
-    return hub.call("section", {"axis": a.get("axis", "none"), "offset": a.get("offset", 0),
-                                "flip": a.get("flip", False)})
+    return hub.call("section", _vp(a, {"axis": a.get("axis", "none"), "offset": a.get("offset", 0), "flip": a.get("flip", False)}))
 
 
 def t_set_parts(a):
-    return hub.call("parts", {"visible": a.get("visible"), "ghost": a.get("ghost", False)})
+    return hub.call("parts", _vp(a, {"visible": a.get("visible"), "ghost": a.get("ghost", False)}))
+
+
+def t_set_display(a):
+    return hub.call("display", _vp(a, {k: a[k] for k in ("mode", "part_colors", "explode") if k in a}))
+
+
+def t_compare(a):
+    return hub.call("compare", _vp(a, {"rev": a.get("rev")}))
+
+
+def t_set_layout(a):
+    vps = hub.call("layout", {"count": a.get("count"), "viewports": a.get("viewports"), "sync": a.get("sync")}, timeout=60)
+    return {"viewports": [{k: v.get(k) for k in ("index", "design", "rev", "label", "parts")} for v in vps]}
+
+
+def t_annotate(a):
+    return hub.call("annotate", _vp(a, {"items": a.get("items") or [], "clear": a.get("clear", False)}))
+
+
+def t_clear_annotations(a):
+    return hub.call("clear_annotations", _vp(a, {}))
+
+
+def t_show_panel(a):
+    return hub.call("panel", {k: a[k] for k in ("id", "title", "markdown", "html", "buttons", "width") if k in a})
+
+
+def t_close_panel(a):
+    return hub.call("close_panel", {"id": a.get("id")})
+
+
+def t_eval_js(a):
+    return {"result": hub.call("eval", {"code": a["code"]}, timeout=60)}
 
 
 def t_rebuild(a):
@@ -411,45 +514,70 @@ def t_rebuild(a):
 
 
 PT = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
-DES = {"type": "string", "description": "Tasarım adı (designs/<ad>.sculta). Boşsa viewer'daki tasarım."}
+DES = {"type": "string", "description": "Design name (designs/<name>.sculta). Default: the design in the active viewport."}
+VP = {"type": "integer", "description": "Viewport index (0-3). Default: the active viewport."}
+ITEM = {"type": "object", "description":
+        "One annotation, mm in the Sculta frame. type 'dist' {a,b,text?} dimension line; 'circle' {center,axis,diameter|r,text?}; "
+        "'label' {point,text}; 'arrow' {from,to,text?}; 'polyline' {points:[[x,y,z],...],text?}; 'angle' {a,b,text}. "
+        "'detail' adds a second line in the side list."}
 
 TOOLS = [
-    ("list_designs", t_list_designs, "List the designs in the workspace with build status and open note counts.",
-     {}),
-    ("open_design", t_open_design, "Show a design in the viewer (optionally an older git revision).",
-     {"design": DES, "rev": {"type": "string", "description": "git commit sha; omit for the working copy"}}),
+    ("list_designs", t_list_designs, "List the designs in the workspace with build status and open note counts.", {}),
+    ("open_design", t_open_design, "Show a design (optionally an older git revision) in a viewport; label tags the viewport.",
+     {"design": DES, "rev": {"type": "string", "description": "git sha; omit for the live working copy"},
+      "label": {"type": "string"}, "viewport": VP}),
     ("get_status", t_get_status,
-     "Build status and Sculta report (watertight, critique) of a design, the viewer camera/section state and its open notes.",
+     "Build status and Sculta report of a design, the full viewer state (layout, every viewport's camera/section/display/measures) and open notes.",
      {"design": DES}),
+    ("get_features", t_get_features,
+     "Holes/cylinders (kind bore|boss, diameter, axis, center, height) and planar faces (normal, offset, area, bbox) Sculta finds in the built model, mm.",
+     {"design": DES, "rev": {"type": "string"}}),
+    ("set_layout", t_set_layout,
+     "Show 1-4 viewports side by side, e.g. variants or revisions to compare. viewports: [{design, rev?, label?, view?, display?}]. sync=true links cameras.",
+     {"count": {"type": "integer"}, "viewports": {"type": "array", "items": {"type": "object"}}, "sync": {"type": "boolean"}}),
     ("set_view", t_set_view,
-     "Move the viewer camera. Either a preset view (iso, front, back, left, right, top, bottom) or eye/target "
-     "points in the Sculta frame (Z up, mm). fit=true frames the whole model.",
-     {"view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom"]},
-      "eye": PT, "target": PT, "up": PT, "fit": {"type": "boolean"},
-      "ortho": {"type": "boolean", "description": "orthographic projection"}}),
+     "Move a viewport camera: preset view (iso, front, back, left, right, top, bottom) or eye/target in mm (Sculta frame, Z up). fit frames the model, zoom>1 moves closer.",
+     {"view": {"type": "string", "enum": list(["iso", "front", "back", "left", "right", "top", "bottom"])},
+      "eye": PT, "target": PT, "up": PT, "fit": {"type": "boolean"}, "zoom": {"type": "number"},
+      "ortho": {"type": "boolean"}, "viewport": VP}),
+    ("set_display", t_set_display,
+     "Display mode of a viewport (shaded, plain, render = soft shadows + AO, wire, xray), part_colors (one colour per part), explode 0..1 for assemblies.",
+     {"mode": {"type": "string", "enum": ["shaded", "plain", "render", "wire", "xray"]}, "part_colors": {"type": "boolean"},
+      "explode": {"type": "number"}, "viewport": VP}),
+    ("set_section", t_set_section, "Section plane normal to x, y or z at offset mm (cut faces drawn red); axis 'none' removes it.",
+     {"axis": {"type": "string", "enum": ["x", "y", "z", "none"]}, "offset": {"type": "number"}, "flip": {"type": "boolean"}, "viewport": VP}),
+    ("set_parts", t_set_parts, "Show only the named parts (null shows all). ghost=true draws the others transparent.",
+     {"visible": {"type": ["array", "null"], "items": {"type": "string"}}, "ghost": {"type": "boolean"}, "viewport": VP}),
+    ("compare", t_compare, "Overlay another revision of the same design as an orange ghost (rev sha, 'live' for the working copy, null to remove).",
+     {"rev": {"type": ["string", "null"]}, "viewport": VP}),
     ("screenshot", t_screenshot,
-     "Take a PNG of exactly what the viewer shows (camera, section, notes). Falls back to a Sculta render if no viewer tab is open.",
-     {"width": {"type": "integer"}, "height": {"type": "integer"},
-      "labels": {"type": "boolean", "description": "draw note/measure labels (default true)"}, "design": DES}),
+     "PNG of what the viewer shows (all viewports in a grid, or one with viewport=i), with labels. Falls back to a Sculta render if no viewer is open.",
+     {"width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean"}, "viewport": VP, "design": DES}),
+    ("annotate", t_annotate, "Draw dimension lines, circles, labels, arrows or polylines on the model (shown in purple, listed in the side panel).",
+     {"items": {"type": "array", "items": ITEM}, "clear": {"type": "boolean", "description": "remove earlier agent annotations first"}, "viewport": VP}),
+    ("clear_annotations", t_clear_annotations, "Remove the agent's annotations from a viewport.", {"viewport": VP}),
+    ("show_panel", t_show_panel,
+     "Show a card over the viewer: title + markdown (tables, lists, **bold**, images ![](build/shots/x.png)) or html, optional buttons [{id,label}]. "
+     "Use it to explain, show numbers, or offer options; the user's button press arrives via wait_for_user.",
+     {"id": {"type": "string"}, "title": {"type": "string"}, "markdown": {"type": "string"}, "html": {"type": "string"},
+      "buttons": {"type": "array", "items": {"type": "object"}}, "width": {"type": "integer"}}),
+    ("close_panel", t_close_panel, "Close one panel (id) or all panels.", {"id": {"type": "string"}}),
+    ("wait_for_user", t_wait_for_user,
+     "Block until the user does something in the viewer (presses a panel button, adds a note, makes a measurement, clicks a point), up to timeout s (max 110).",
+     {"timeout": {"type": "number"}, "types": {"type": "array", "items": {"type": "string", "enum": ["choice", "note", "measure", "pick", "panel_closed"]}}}),
     ("get_notes", t_get_notes,
-     "Notes the user left by clicking on the model: point (mm, Sculta frame), surface normal, part, text, design revision.",
+     "Notes the user left by clicking on the model: point (mm), surface normal, part, feature under it (e.g. hole Ø), text, revision.",
      {"design": DES, "status": {"type": "string", "enum": ["open", "resolved", "all"]}}),
     ("resolve_note", t_resolve_note, "Mark a user note as done, with a short reply shown to the user.",
      {"design": DES, "id": {"type": "string"}, "reply": {"type": "string"}}),
-    ("get_selection", t_get_selection,
-     "The point the user last clicked and the last measurement (two points and their distance, mm).", {}),
-    ("show_marker", t_show_marker, "Put a labelled marker at a point (mm, Sculta frame) to show the user something.",
-     {"point": PT, "label": {"type": "string"}, "clear": {"type": "boolean", "description": "remove earlier markers"}}),
-    ("clear_markers", t_clear_markers, "Remove the agent's markers.", {}),
-    ("set_section", t_set_section, "Cut the view with a section plane normal to x, y or z at offset mm; axis 'none' removes it.",
-     {"axis": {"type": "string", "enum": ["x", "y", "z", "none"]}, "offset": {"type": "number"},
-      "flip": {"type": "boolean"}}),
-    ("set_parts", t_set_parts, "Show only the named parts (null shows all). ghost=true draws hidden parts transparent.",
-     {"visible": {"type": ["array", "null"], "items": {"type": "string"}}, "ghost": {"type": "boolean"}}),
-    ("rebuild", t_rebuild, "Rebuild a design now and return the Sculta report (the watcher also rebuilds on save).",
-     {"design": DES}),
+    ("get_selection", t_get_selection, "The point the user last clicked, the measurements in each viewport and recent user events.", {}),
+    ("eval_js", t_eval_js,
+     "Escape hatch: run async JavaScript in the viewer page with (app, THREE, vp, helpers{toS,fromS}); return a JSON-able value. "
+     "app.viewports[i] has scene, camera, controls, model, measures. Use for anything the other tools cannot do.",
+     {"code": {"type": "string"}}),
+    ("rebuild", t_rebuild, "Rebuild a design now and return the Sculta report (the watcher also rebuilds on save).", {"design": DES}),
 ]
-REQUIRED = {"resolve_note": ["id"], "show_marker": ["point"]}
+REQUIRED = {"resolve_note": ["id"], "eval_js": ["code"]}
 TOOL_FN = {n: f for n, f, _, _ in TOOLS}
 
 
@@ -478,7 +606,8 @@ def mcp_handle(msg: dict):
                 raise ValueError(f"unknown tool {params.get('name')}")
             try:
                 out = fn(params.get("arguments") or {})
-                content = out if isinstance(out, list) else [
+                is_content = isinstance(out, list) and out and all(isinstance(x, dict) and x.get("type") in ("image", "text") and len(x) <= 3 for x in out)
+                content = out if is_content else [
                     {"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1)}]
                 result = {"content": content, "isError": False}
             except Exception as e:
@@ -560,6 +689,13 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"history": history(q["design"])})
             if path == "/api/notes":
                 return self._send(200, {"notes": load_notes(q["design"])})
+            if path == "/api/features":
+                return self._send(200, {"features": load_features(q["design"], q.get("rev"))})
+            if path.startswith("/file/"):
+                f = (ROOT / path[len("/file/"):]).resolve()
+                if any(d.resolve() in f.parents for d in (BUILD, DESIGNS)) and f.is_file():
+                    return self._file(f)
+                return self._send(404, {"error": "not found"})
             if path.startswith("/model/") and path.endswith(".glb"):
                 name = path[len("/model/"):-4]
                 if "/" in name or "\\" in name or ".." in name:
@@ -602,11 +738,16 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/pick":
                 body["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 hub.selection = {**hub.selection, **body}
+                hub.event({"type": "pick", **{k: body.get(k) for k in ("design", "viewport", "pick")}})
+                return self._send(200, {"ok": True})
+            if path == "/api/event":
+                hub.event(body)
                 return self._send(200, {"ok": True})
             if path == "/api/notes":
                 name = body["design"]
                 note = {"id": uuid.uuid4().hex[:8], "status": "open", "text": body["text"],
                         "point": body["point"], "normal": body.get("normal"), "part": body.get("part"),
+                        "feature": body.get("feature"),
                         "camera": body.get("camera"), "rev": body.get("rev") or head_short(),
                         "created": time.strftime("%Y-%m-%d %H:%M:%S")}
                 with notes_lock:
@@ -614,6 +755,7 @@ class H(BaseHTTPRequestHandler):
                     notes.append(note)
                     save_notes(name, notes)
                 hub.broadcast({"type": "notes", "design": name})
+                hub.event({"type": "note", "design": name, "note": note})
                 return self._send(200, note)
             if path == "/api/notes/delete":
                 name = body["design"]

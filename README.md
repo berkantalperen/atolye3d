@@ -27,24 +27,27 @@ Sadece Python 3 standart kütüphanesi ve Sculta gerekir. three.js tarayıcıda 
 
 | | |
 |---|---|
-| Canlı yenileme | `.sculta` kaydedilince ~0,1–1 s içinde derlenir ve kamera yerinden oynamadan yeniden yüklenir. Hata olursa son sağlam model kalır, hata metni altta kırmızı görünür. |
+| Canlı yenileme | `.sculta` kaydedilince ~0,1–1 s içinde derlenir, kamera yerinden oynamadan yeniden yüklenir. Hata olursa son sağlam model kalır, hata satırı kırmızı görünür. |
+| Çoklu görünüm | ▢ ◫ ⊞ ile 1, 2 ya da 4 görünüm; her birinde ayrı tasarım/sürüm/görüntü modu. ⛓ kameraları eşitler. Araç çubuğu ve yan panel seçili (mavi çerçeveli) görünüme uygulanır. |
 | Gezinme | sol sürükle döndür, sağ sürükle kaydır, tekerlek yakınlaş; İzo/Ön/Sağ/Üst (1–4), Sığdır (F), Ortografik (O) |
-| Seçim | Gez modunda tıklanan nokta, yüzey normali ve parça adı gösterilir; ajan `get_selection` ile görür |
-| Ölçüm (M) | iki noktaya tıkla: mesafe ve dx/dy/dz. Üçgen köşelerine 12 px içinde yapışır (⌖), Alt ile serbest |
-| Not (N) | noktaya tıkla, yaz (Ctrl+Enter). Not; nokta, normal, parça, kamera ve git sürümüyle saklanır. Listede nota tıklayınca kamera o açıya döner |
-| Kesit | X/Y/Z düzlemi, kaydırıcı ile konum, ⇄ ile yön; kesilen yüzler kırmızı dolu görünür |
-| Parçalar | çok parçalı sahnede parça gizle/göster |
-| Sürümler | üstteki listeden git geçmişindeki herhangi bir sürümü aç (o anki betikten derlenir) |
-| Rapor | Sculta'nın su geçirmezlik / boyut / `--critique` çıktısı yan panelde |
+| Ölçüm (M) | **Mesafe**: köşe ve kenarlara yapışır (Alt ile serbest); paralel yüzeylerde dik mesafe, iki delikte eksenler arası mesafe de verilir. **Çap**: deliğe/silindire tıkla (Sculta'nın silindir tanıması, tam değer) ya da kenarda 3 nokta. **Açı**: iki yüzey. Ölçüler yan panelde listelenir. |
+| Delikler | yan panelde tüm delik/silindirler çaplarına göre gruplu; tıklayınca modelde işaretlenir |
+| Not (N) | noktaya tıkla, yaz (Ctrl+Enter). Not; nokta, normal, parça, altındaki delik/yüzey, kamera ve git sürümüyle saklanır |
+| Montaj | parça listesi (renk, gizle, "yalnız", tıklayınca vurgula), Renkler (parça başına renk), Patlat kaydırıcısı |
+| Görüntü modu (D) | Gölgeli + kenar, Gölgeli, Render (yumuşak gölge + ortam perdelemesi), Tel kafes, X-ray |
+| Kesit | X/Y/Z düzlemi, kaydırıcı ile konum, ⇄ ile yön; kesilen yüzler kırmızı dolu |
+| Sürümler | her görünümde git geçmişinden herhangi bir sürüm; **Karşılaştır** başka bir sürümü turuncu hayalet olarak bindirir |
+| Ajan kartları | ajan görüntüleyicinin üstüne tablo/resim/düğmeli kart açabilir; düğmeye basınca ajana iletilir |
+| 📷 | o anki düzenin ekran görüntüsünü indirir |
 
 Tüm koordinatlar **mm, Sculta çerçevesi (Z yukarı)**; "Ön" görünüm +Y yönüne bakar.
 
 ## MCP araçları (ajan için)
 
-`list_designs`, `open_design` (eski sürüm dahil), `get_status`, `get_notes`, `resolve_note`, `get_selection`,
-`set_view`, `screenshot` (görüntüleyicinin gösterdiği her şey, etiketlerle; sekme yoksa Sculta render'ı),
-`set_section`, `set_parts`, `show_marker`, `clear_markers`, `rebuild`.
-Birden çok görüntüleyici sekmesi açıksa komutlar en son dokunulan sekmeye gider.
+`list_designs`, `open_design`, `get_status`, `get_features`, `set_layout`, `set_view`, `set_display`, `set_section`,
+`set_parts`, `compare`, `screenshot`, `annotate`, `clear_annotations`, `show_panel`, `close_panel`, `wait_for_user`,
+`get_notes`, `resolve_note`, `get_selection`, `eval_js`, `rebuild`. Ayrıntılar `AGENTS.md` içinde.
+Birden çok tarayıcı sekmesi açıksa komutlar en son dokunulan sekmeye gider.
 
 ## Ajanlara bağlama
 

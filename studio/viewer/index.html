@@ -15,13 +15,22 @@
 <body>
 <header id="bar">
   <span class="brand">Atölye3D</span>
-  <select id="design" title="Tasarım"></select>
-  <select id="rev" title="Sürüm (git geçmişi)"></select>
+  <div class="group" id="layouts" title="Aynı anda kaç görünüm">
+    <button data-layout="1" class="on" title="Tek görünüm">▢</button>
+    <button data-layout="2" title="Yan yana iki görünüm">◫</button>
+    <button data-layout="4" title="Dört görünüm">⊞</button>
+    <button id="sync" title="Görünümlerin kameralarını eşitle">⛓</button>
+  </div>
   <span class="sep"></span>
   <div class="group" id="modes">
-    <button data-mode="look" class="on" title="Döndür / seç (Esc)">Gez</button>
-    <button data-mode="measure" title="İki nokta arası ölç (M)">Ölç</button>
-    <button data-mode="note" title="Tıkladığın noktaya not bırak (N)">Not</button>
+    <button data-mode="look" class="on" title="Gez / seç (Esc)">Gez</button>
+    <button data-mode="measure" title="Ölç (M)">Ölç</button>
+    <select id="mtool" title="Ölçü türü">
+      <option value="dist">Mesafe</option>
+      <option value="diam">Çap / daire</option>
+      <option value="angle">Açı</option>
+    </select>
+    <button data-mode="note" title="Noktaya not bırak (N)">Not</button>
   </div>
   <span class="sep"></span>
   <div class="group" id="views">
@@ -34,6 +43,18 @@
   </div>
   <span class="sep"></span>
   <div class="group">
+    <select id="dmode" title="Görüntü modu (D)">
+      <option value="shaded">Gölgeli + kenar</option>
+      <option value="plain">Gölgeli</option>
+      <option value="render">Render</option>
+      <option value="wire">Tel kafes</option>
+      <option value="xray">X-ray</option>
+    </select>
+    <button id="pcolors" title="Her parçaya ayrı renk">Renkler</button>
+    <label class="mini" title="Montajı patlat">Patlat <input id="explode" type="range" min="0" max="100" value="0"></label>
+  </div>
+  <span class="sep"></span>
+  <div class="group">
     <select id="secAxis" title="Kesit düzlemi">
       <option value="none">Kesit yok</option><option value="x">Kesit X</option>
       <option value="y">Kesit Y</option><option value="z">Kesit Z</option>
@@ -41,26 +62,36 @@
     <input id="secOff" type="range" min="0" max="1000" value="500" title="Kesit konumu">
     <button id="secFlip" title="Kesit yönünü çevir">⇄</button>
   </div>
-  <span id="build" class="pill">…</span>
+  <span class="sep"></span>
+  <div class="group">
+    <select id="compare" title="Başka bir sürümü hayalet olarak üstüne bindir"><option value="">Karşılaştır: yok</option></select>
+    <button id="shot" title="Ekran görüntüsünü indir">📷</button>
+  </div>
 </header>
-<div id="stage">
-  <canvas id="c"></canvas>
-  <div id="labels"></div>
-  <div id="err" hidden></div>
-  <div id="hint"></div>
-</div>
+<main id="main">
+  <div id="grid"></div>
+  <div id="panels"></div>
+</main>
 <aside id="side">
   <section>
     <h3>Seçim</h3>
     <div id="sel" class="mono muted">Modele tıkla.</div>
   </section>
   <section>
+    <h3>Ölçüler <button id="clearMeas" class="tiny" title="Bu görünümdeki ölçüleri sil">temizle</button></h3>
+    <ol id="meas" class="list"></ol>
+  </section>
+  <section>
     <h3>Notlar <button id="showResolved" class="tiny" title="Çözülenleri göster/gizle">çözülenler</button></h3>
-    <ol id="notes"></ol>
+    <ol id="notes" class="list"></ol>
   </section>
   <section>
     <h3>Parçalar</h3>
     <div id="parts"></div>
+  </section>
+  <section>
+    <h3>Delikler ve silindirler</h3>
+    <div id="feats" class="mono"></div>
   </section>
   <section>
     <h3>Sculta raporu</h3>
