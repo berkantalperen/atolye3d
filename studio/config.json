@@ -1,5 +1,5 @@
 {
-  "sculta_exe": "C:/Users/berka/Desktop/3d-agent-bench/tools/sculta/target/release/sculta.exe",
+  "sculta_exe": "sculta",
   "host": "127.0.0.1",
   "port": 8770,
   "default_design": "motor_braketi"

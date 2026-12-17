@@ -1,13 +1,14 @@
-# Sculta Studio — design workspace
+# Atölye3D — design workspace
 
 Each design is one Sculta script, `designs/<name>.sculta`. Every change to a design is one git commit.
 A live viewer (http://127.0.0.1:8770/) rebuilds and reloads the model whenever a script is saved.
 The user looks at the model there, measures, and clicks points to leave notes for you.
 
 ## Tools
-- Sculta CLI: `C:/Users/berka/Desktop/3d-agent-bench/tools/sculta/target/release/sculta.exe`
+- Sculta CLI: `sculta` (on PATH, or the path in `studio/config.local.json`; on this PC
+  `C:/Users/berka/Desktop/3d-agent-bench/tools/sculta/target/release/sculta.exe`)
   (language reference: `sculta spec`, topics `sculta spec --topic scene|curves|deform|uv|remesh`).
-- MCP server `sculta-studio` (configured in `.mcp.json` for Claude Code and `.codex/config.toml` for Codex):
+- MCP server `atolye3d` (configured in `.mcp.json` for Claude Code and `.codex/config.toml` for Codex):
   `list_designs`, `open_design`, `get_status`, `get_notes`, `resolve_note`, `get_selection`,
   `set_view`, `screenshot`, `set_section`, `set_parts`, `show_marker`, `clear_markers`, `rebuild`.
   It starts the viewer server by itself if it is not running.

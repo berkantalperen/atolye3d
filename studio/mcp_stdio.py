@@ -1,4 +1,4 @@
-"""stdio MCP bridge for Sculta Studio.
+"""stdio MCP bridge for Atölye3D.
 
 Agents (Claude Code, Codex, Antigravity) start this as a stdio MCP server. It makes sure the
 studio server is running (starts it in the background if not) and forwards every JSON-RPC
@@ -25,7 +25,7 @@ def err(*a):
 def alive():
     try:
         with urllib.request.urlopen(BASE + "/api/ping", timeout=1.5) as r:
-            return json.load(r).get("app") == "sculta-studio"
+            return json.load(r).get("app") == "atolye3d"
     except Exception:
         return False
 
@@ -48,9 +48,9 @@ def ensure_server():
     for _ in range(50):
         time.sleep(0.2)
         if alive():
-            err("sculta-studio server started on", BASE)
+            err("atolye3d server started on", BASE)
             return
-    err("sculta-studio server did not start; see build/server.log")
+    err("atolye3d server did not start; see build/server.log")
 
 
 def forward(msg):
@@ -86,7 +86,7 @@ def main():
                 out = None
             if out is None and isinstance(msg, dict) and msg.get("id") is not None:
                 out = {"jsonrpc": "2.0", "id": msg["id"],
-                       "error": {"code": -32000, "message": f"sculta-studio unreachable: {e}"}}
+                       "error": {"code": -32000, "message": f"atolye3d unreachable: {e}"}}
         if out is not None:
             sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
             sys.stdout.flush()

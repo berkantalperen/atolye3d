@@ -1,3 +1,4 @@
 build/
 __pycache__/
 *.tmp.glb
+studio/config.local.json

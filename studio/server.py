@@ -1,4 +1,4 @@
-"""Sculta Studio: live viewer server + MCP endpoint.
+"""Atölye3D: live viewer server + MCP endpoint.
 
 One process does everything:
   * watches designs/*.sculta and rebuilds each into build/<name>.glb with Sculta
@@ -16,6 +16,7 @@ import base64
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -35,7 +36,9 @@ SHOTS = BUILD / "shots"
 REVS = BUILD / "rev"
 
 CFG = json.loads((STUDIO / "config.json").read_text(encoding="utf-8"))
-SCULTA = os.environ.get("SCULTA_EXE") or CFG["sculta_exe"]
+if (STUDIO / "config.local.json").exists():  # machine-specific overrides, not in git
+    CFG.update(json.loads((STUDIO / "config.local.json").read_text(encoding="utf-8")))
+SCULTA = os.environ.get("SCULTA_EXE") or shutil.which(CFG.get("sculta_exe", "sculta")) or CFG.get("sculta_exe", "sculta")
 HOST = CFG.get("host", "127.0.0.1")
 PORT = int(os.environ.get("STUDIO_PORT") or CFG.get("port", 8770))
 URL = f"http://{HOST}:{PORT}/"
@@ -110,6 +113,8 @@ def run_sculta(src: Path, out: Path, cwd: Path) -> dict:
     try:
         report = json.loads(p.stdout)
         text = report.get("text") or ""
+        if report.get("error") and not text:
+            text = "HATA: " + str(report["error"])
     except Exception:
         text = p.stdout
     ok = p.returncode == 0 and out.exists()
@@ -192,17 +197,32 @@ class Hub:
         self.state: dict = {}         # last state reported by a viewer tab
         self.selection: dict = {}     # last pick / measurement
         self.current = CFG.get("default_design")
+        self.tabs: dict[str, queue.Queue] = {}  # tab id -> queue
+        self.active = None                       # tab the user touched last; commands go there
 
-    def add(self):
+    def add(self, tab=None):
         q = queue.Queue()
         with self.lock:
             self.clients.append(q)
+            if tab:
+                self.tabs[tab] = q
+                self.active = tab
         return q
 
     def remove(self, q):
         with self.lock:
             if q in self.clients:
                 self.clients.remove(q)
+            for t, tq in list(self.tabs.items()):
+                if tq is q:
+                    del self.tabs[t]
+                    if self.active == t:
+                        self.active = next(reversed(self.tabs), None)
+
+    def touch(self, tab):
+        with self.lock:
+            if tab in self.tabs:
+                self.active = tab
 
     def count(self):
         with self.lock:
@@ -227,7 +247,13 @@ class Hub:
         ev = threading.Event()
         with self.lock:
             self.pending[cid] = {"event": ev, "result": None}
-        self.broadcast({"type": "cmd", "id": cid, "action": action, "params": params or {}})
+        msg = {"type": "cmd", "id": cid, "action": action, "params": params or {}}
+        with self.lock:
+            target = self.tabs.get(self.active) if self.active else None
+        if target:
+            target.put(msg)  # only the tab the user last used answers
+        else:
+            self.broadcast(msg)
         if not ev.wait(timeout):
             with self.lock:
                 self.pending.pop(cid, None)
@@ -435,7 +461,7 @@ def mcp_handle(msg: dict):
         if method == "initialize":
             result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                       "capabilities": {"tools": {"listChanged": False}},
-                      "serverInfo": {"name": "sculta-studio", "version": "0.1.0"},
+                      "serverInfo": {"name": "atolye3d", "version": "0.1.0"},
                       "instructions": "Live viewer for Sculta designs in " + str(DESIGNS) +
                                       ". Points are in mm, Sculta frame (Z up). Read the user's notes with get_notes, "
                                       "look with set_view/screenshot, resolve notes after fixing them."}
@@ -522,9 +548,9 @@ class H(BaseHTTPRequestHandler):
                     return self._file(f)
                 return self._send(404, {"error": "not found"})
             if path == "/events":
-                return self._sse()
+                return self._sse(q.get("tab"))
             if path == "/api/ping":
-                return self._send(200, {"ok": True, "app": "sculta-studio", "tabs": hub.count()})
+                return self._send(200, {"ok": True, "app": "atolye3d", "tabs": hub.count()})
             if path == "/api/designs":
                 return self._send(200, {"designs": designs_list(), "current": current_design()})
             if path == "/api/status":
@@ -566,7 +592,11 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/cmd-result":
                 hub.resolve(body.get("id"), body)
                 return self._send(200, {"ok": True})
+            if path == "/api/active":
+                hub.touch(body.get("tab"))
+                return self._send(200, {"ok": True})
             if path == "/api/state":
+                hub.touch(body.get("tab"))
                 hub.state = body
                 return self._send(200, {"ok": True})
             if path == "/api/pick":
@@ -603,13 +633,13 @@ class H(BaseHTTPRequestHandler):
     def _file(self, f: Path):
         self._send(200, f.read_bytes(), MIME.get(f.suffix, "application/octet-stream"))
 
-    def _sse(self):
+    def _sse(self, tab=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
-        q = hub.add()
+        q = hub.add(tab)
         try:
             self.wfile.write(b": hello\n\n")
             self.wfile.flush()
@@ -630,11 +660,11 @@ class H(BaseHTTPRequestHandler):
 
 def main():
     if not Path(SCULTA).exists():
-        sys.exit(f"Sculta not found: {SCULTA} (set sculta_exe in studio/config.json or SCULTA_EXE)")
+        sys.exit(f"Sculta not found: {SCULTA} (put it on PATH, set SCULTA_EXE, or sculta_exe in studio/config.local.json)")
     srv = ThreadingHTTPServer((HOST, PORT), H)
     srv.daemon_threads = True
     threading.Thread(target=builds.watch, daemon=True).start()
-    log("Sculta Studio on", URL, "| designs:", DESIGNS)
+    log("Atölye3D on", URL, "| designs:", DESIGNS)
     if "--open" in sys.argv:
         webbrowser.open(URL)
     srv.serve_forever()

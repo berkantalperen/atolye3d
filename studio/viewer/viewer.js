@@ -1,4 +1,4 @@
-// Sculta Studio viewer. GLB from Sculta is Y-up in metres; everything shown to people and
+// Atölye3D viewer. GLB from Sculta is Y-up in metres; everything shown to people and
 // agents is in the Sculta frame (Z up) in millimetres.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -75,12 +75,15 @@ async function loadModel({ keepCamera = true } = {}) {
   if (S.model) { world.remove(S.model); disposeTree(S.model); }
   S.model = gltf.scene;
   S.model.traverse((o) => {
-    if (!o.isMesh) return;
+    if (!o.isMesh || o.userData.isCap) return;
     o.material = o.material.clone();
     o.userData.part = partName(o);
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 32),
       new THREE.LineBasicMaterial({ color: 0x2a3038, transparent: true, opacity: 0.35 }));
     edges.userData.isEdge = true; o.add(edges);
+    // Section cap: back faces seen through the cut are drawn flat red, so a cut reads as solid.
+    const cap = new THREE.Mesh(o.geometry, new THREE.MeshBasicMaterial({ color: 0xc8503c, side: THREE.BackSide }));
+    cap.userData.isCap = true; cap.visible = false; o.add(cap);
   });
   world.add(S.model);
   S.box.setFromObject(S.model);
@@ -115,12 +118,13 @@ function applyMaterials() {
   const on = S.section.axis !== 'none';
   S.model?.traverse((o) => {
     if (o.userData.isEdge) { o.material.clippingPlanes = on ? [clipPlane] : null; return; }
+    if (o.userData.isCap) { o.material.clippingPlanes = [clipPlane]; o.visible = on && !(S.hidden.has(o.parent.userData.part)); return; }
     if (!o.isMesh) return;
     const hidden = S.hidden.has(o.userData.part);
     o.visible = !hidden || S.ghost;
     const m = o.material;
     m.clippingPlanes = on ? [clipPlane] : null;
-    m.side = on ? THREE.DoubleSide : THREE.FrontSide;
+    m.side = THREE.FrontSide;
     m.transparent = hidden && S.ghost; m.opacity = hidden && S.ghost ? 0.15 : 1; m.depthWrite = !(hidden && S.ghost);
     m.needsUpdate = true;
   });
@@ -198,13 +202,24 @@ function pick(ev) {
   if (!S.model) return null;
   const r = canvas.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1), camera);
-  const meshes = []; S.model.traverse((o) => { if (o.isMesh && o.visible && !(S.hidden.has(o.userData.part))) meshes.push(o); });
+  const meshes = []; S.model.traverse((o) => { if (o.isMesh && !o.userData.isCap && o.visible && !(S.hidden.has(o.userData.part))) meshes.push(o); });
   const on = S.section.axis !== 'none';
   for (const h of ray.intersectObjects(meshes, false)) {
     if (on && clipPlane.distanceToPoint(h.point) < 0) continue;
     const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : new THREE.Vector3();
     if (n.dot(ray.ray.direction) > 0) n.negate();
-    return { pos: h.point.clone(), point: toS(h.point).map((x) => +x.toFixed(3)), normal: dirS(n).map((x) => +x.toFixed(4)), part: h.object.userData.part };
+    // Snap to the nearest corner of the hit triangle when it is within 12 px (hold Alt to turn off).
+    let p = h.point.clone(), snapped = false;
+    if (h.face && !ev.altKey) {
+      const pos = h.object.geometry.attributes.position; let best = 12;
+      for (const i of [h.face.a, h.face.b, h.face.c]) {
+        const v = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld);
+        const sp = v.clone().project(camera);
+        const d = Math.hypot((sp.x + 1) / 2 * r.width - (ev.clientX - r.left), (1 - sp.y) / 2 * r.height - (ev.clientY - r.top));
+        if (d < best) { best = d; p = v; snapped = true; }
+      }
+    }
+    return { pos: p, point: toS(p).map((x) => +x.toFixed(3)), normal: dirS(n).map((x) => +x.toFixed(4)), part: h.object.userData.part, snapped };
   }
   return null;
 }
@@ -241,7 +256,7 @@ function addMeasurePoint(hit) {
     const [a, b] = S.measure;
     const d = [0, 1, 2].map((i) => b.point[i] - a.point[i]);
     const dist = Math.hypot(...d);
-    $('#sel').innerHTML = `A ${fmtS(a.point)}<br>B ${fmtS(b.point)}<br><b>mesafe ${dist.toFixed(2)} mm</b><br>dx ${f1(d[0])} dy ${f1(d[1])} dz ${f1(d[2])}`;
+    $('#sel').innerHTML = `A ${fmtS(a.point)}${a.snapped ? ' ⌖' : ''}<br>B ${fmtS(b.point)}${b.snapped ? ' ⌖' : ''}<br><b>mesafe ${dist.toFixed(2)} mm</b><br>dx ${f1(d[0])} dy ${f1(d[1])} dz ${f1(d[2])}`;
     post('/api/pick', { design: S.design, measure: { a: a.point, b: b.point, distance: +dist.toFixed(3), delta: d.map((x) => +x.toFixed(3)), parts: [a.part, b.part] } });
   } else {
     $('#sel').innerHTML = `A ${fmtS(hit.point)}<br><span class="muted">ikinci noktaya tıkla</span>`;
@@ -321,7 +336,7 @@ function placeLabels() {
 
 // ---------- parts
 function buildPartsList() {
-  const names = new Set(); S.model.traverse((o) => { if (o.isMesh) names.add(o.userData.part); });
+  const names = new Set(); S.model.traverse((o) => { if (o.isMesh && !o.userData.isCap) names.add(o.userData.part); });
   const box = $('#parts'); box.innerHTML = '';
   [...names].sort().forEach((n) => {
     const l = document.createElement('label');
@@ -333,7 +348,7 @@ function buildPartsList() {
 }
 function setParts({ visible = null, ghost = false } = {}) {
   S.ghost = !!ghost; S.hidden = new Set();
-  if (visible) S.model?.traverse((o) => { if (o.isMesh && !visible.includes(o.userData.part)) S.hidden.add(o.userData.part); });
+  if (visible) S.model?.traverse((o) => { if (o.isMesh && !o.userData.isCap && !visible.includes(o.userData.part)) S.hidden.add(o.userData.part); });
   applyMaterials(); buildPartsList(); pushState();
   return { hidden: [...S.hidden], ghost: S.ghost };
 }
@@ -375,7 +390,7 @@ async function openDesign(name, rev = '') {
   $('#design').value = name;
   await refreshStatus(); await refreshHistory(); await loadNotes();
   await loadModel({ keepCamera: !changed && !!S.model });
-  document.title = `${name} · Sculta Studio`;
+  document.title = `${name} · Atölye3D`;
 }
 $('#design').onchange = (e) => openDesign(e.target.value);
 $('#rev').onchange = (e) => openDesign(S.design, e.target.value);
@@ -387,7 +402,7 @@ function setMode(m) {
   S.mode = m; if (m !== 'measure') S.measure = [];
   document.querySelectorAll('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
   $('#hint').textContent = { look: 'Sol tık: seç · sürükle: döndür · sağ tık: kaydır · tekerlek: yakınlaş · mm, Z yukarı',
-    measure: 'Ölç: iki noktaya tıkla', note: 'Not: modelde bir noktaya tıkla' }[m];
+    measure: 'Ölç: iki noktaya tıkla · köşelere yapışır (⌖), Alt ile serbest', note: 'Not: modelde bir noktaya tıkla' }[m];
   drawOverlay();
 }
 document.querySelectorAll('#modes button').forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
@@ -411,11 +426,17 @@ let stateTimer = null;
 function pushState() {
   clearTimeout(stateTimer);
   stateTimer = setTimeout(() => post('/api/state', {
-    design: S.design, rev: S.rev || null, camera: camState(), section: S.section, hidden_parts: [...S.hidden], mode: S.mode,
+    tab: TAB, design: S.design, rev: S.rev || null, camera: camState(), section: S.section, hidden_parts: [...S.hidden], mode: S.mode,
     model_bbox_mm: S.box.isEmpty() ? null : [toS(S.box.min), toS(S.box.max)].map((p) => p.map((x) => +x.toFixed(2))),
   }), 250);
 }
 controls.addEventListener('end', pushState);
+// Agent commands go to the tab the user used last.
+const TAB = Math.random().toString(36).slice(2, 10);
+const touch = () => post('/api/active', { tab: TAB });
+window.addEventListener('focus', touch);
+canvas.addEventListener('pointerdown', touch);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) touch(); });
 
 function screenshot({ width, height, labels: withLabels = true } = {}) {
   const w0 = stage.clientWidth, h0 = stage.clientHeight;
@@ -452,7 +473,7 @@ const COMMANDS = {
   parts: (p) => setParts(p),
 };
 function connect() {
-  const es = new EventSource('/events');
+  const es = new EventSource('/events?tab=' + TAB);
   es.onmessage = async (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === 'build') {
