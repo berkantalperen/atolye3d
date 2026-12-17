@@ -21,7 +21,8 @@ The user looks at the model there, measures, and clicks points to leave notes fo
     mark ✎1, ✎2 … that stays on the model. When the user says "here/this/şurası" or a ✎ number, call
     `get_gestures` (returns the marks you have not read yet: path points, parts and holes/faces touched, and for a
     circled region what is inside it). `clear_gestures` once a mark is handled. `get_pointer` = where the mouse is now.
-    Selections are marks too (kind "seçim", from Seç mode with a part / face / edge / vertex filter, Shift adds):
+    The user's live selection (Seç/Ölç modes) and the measurement between two selected items come from
+    `get_selection`; a selection the user turns into a mark (✎ İşaret yap / Enter) is a mark of kind "seçim":
     `selection` lists each item, e.g. a face with area, plane normal+offset or cylinder Ø/axis/height, an edge with
     length, straight direction or circle Ø/centre, a part with its bbox. Use these numbers to find the exact line in
     the script (Sculta does not export face names, so match by position, Ø and the part name).

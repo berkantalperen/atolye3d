@@ -36,6 +36,89 @@ function circumcircle(a, b, c) {
   return { center, axis: norm(n), r: len(sub(center, a)) };
 }
 
+// ---------- CAD-style measuring between selected entities (all in mm, Sculta frame)
+function minPair(P, Q) {
+  const sub2 = (A, k) => (A.length > k ? A.filter((_, i) => i % Math.ceil(A.length / k) === 0) : A);
+  const a = sub2(P, 700), b = sub2(Q, 700); let best = [1e18, null, null];
+  for (const p of a) for (const q of b) { const d = (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2; if (d < best[0]) best = [d, p, q]; }
+  return { d: Math.sqrt(best[0]), a: best[1], b: best[2] };
+}
+const RANK = { point: 0, line: 1, circle: 2, cyl: 3, plane: 4, curve: 5, surface: 6, body: 7 };
+const angDeg = (u, v) => Math.acos(Math.max(-1, Math.min(1, dot(norm(u), norm(v))))) * 180 / Math.PI;
+const perpTo = (v, ax) => sub(v, mul(ax, dot(v, ax)));
+function measureEntities(sel) {
+  if (!sel.length) return null;
+  if (sel.length > 2) return { title: `${sel.length} öğe seçili`, lines: ['ölçü için 2 öğe seç'], draw: { type: 'label', point: sel[0].anchor } };
+  if (sel.length === 1) {
+    const g = sel[0].geom, i = sel[0].info, at = sel[0].anchor;
+    if (g.kind === 'point') return { title: fmtS(g.p), lines: [`nokta, ${i.part}`], draw: { type: 'label', point: g.p } };
+    if (g.kind === 'line') return { title: `${f2(i.length_mm)} mm`, lines: [`düz kenar, yön ${i.along}`, `${fmtS(i.from)} → ${fmtS(i.to)}`], draw: { type: 'dist', a: i.from, b: i.to } };
+    if (g.kind === 'circle') return { title: `Ø${f2(2 * g.r)}`, lines: [`R ${f2(g.r)}`, `merkez ${fmtS(g.c)}`, i.arc_deg ? `yay ${f1(i.arc_deg)}°, boy ${f2(i.length_mm)} mm` : `çevre ${f2(i.length_mm)} mm`], draw: { type: 'circle', center: g.c, axis: g.axis, r: g.r } };
+    if (g.kind === 'curve') return { title: `${f2(i.length_mm)} mm`, lines: ['eğri kenar boyu'], draw: { type: 'label', point: at } };
+    if (g.kind === 'plane') return { title: `${f1(i.area_mm2)} mm²`, lines: [`düzlem ${i.facing}, ${f2(g.d)} mm`, `normal (${g.n.map((x) => x.toFixed(3)).join(', ')})`], draw: { type: 'label', point: at } };
+    if (g.kind === 'cyl') return { title: `Ø${f2(2 * g.r)}`, lines: [`${i.surface}, R ${f2(g.r)}, boy ${f2(g.h)}`, `eksen (${g.axis.map((x) => x.toFixed(2)).join(', ')}) merkez ${fmtS(g.c)}`, `alan ${f1(i.area_mm2)} mm²`], draw: { type: 'circle', center: g.c, axis: g.axis, r: g.r } };
+    if (g.kind === 'body') return { title: `${i.size.map(f1).join(' × ')} mm`, lines: [`parça ${i.part}, dış ölçü`], draw: { type: 'label', point: at } };
+    return { title: `${f1(i.area_mm2)} mm²`, lines: ['eğri yüzey alanı'], draw: { type: 'label', point: at } };
+  }
+  let [A, B] = sel;
+  if (RANK[A.geom.kind] > RANK[B.geom.kind]) [A, B] = [B, A];
+  const a = A.geom, b = B.geom, lines = [];
+  const near = minPair(a.pts, b.pts);
+  const out = (title, pa, pb, type = 'dist', showNear = type === 'angle') => {
+    if (showNear && near.d > 1e-6) lines.push(`en yakın mesafe ≈ ${f2(near.d)} mm`);
+    return { title, lines, draw: { type, a: pa, b: pb } };
+  };
+  const K = a.kind + '-' + b.kind;
+  if (K === 'point-point') { const d = sub(b.p, a.p); lines.push(`dx ${f2(d[0])} dy ${f2(d[1])} dz ${f2(d[2])}`); return { title: `${f2(len(d))} mm`, lines, draw: { type: 'dist', a: a.p, b: b.p } }; }
+  if (a.kind === 'point' && b.kind === 'line') { const ft = add(b.a, mul(b.dir, dot(sub(a.p, b.a), b.dir))); lines.push('noktadan doğruya dik'); return out(`${f2(len(sub(a.p, ft)))} mm`, a.p, ft); }
+  if (a.kind === 'point' && b.kind === 'plane') { const s = dot(b.n, a.p) - b.d, ft = sub(a.p, mul(b.n, s)); lines.push('noktadan düzleme dik'); return out(`${f2(Math.abs(s))} mm`, a.p, ft); }
+  if (a.kind === 'point' && (b.kind === 'circle' || b.kind === 'cyl')) {
+    const v = sub(a.p, b.c), rad = perpTo(v, b.axis), ft = add(b.c, mul(b.axis, dot(v, b.axis)));
+    lines.push(`eksene ${f2(len(rad))} mm`, `merkeze ${f2(len(v))} mm`); return out(`${f2(len(rad))} mm`, a.p, ft);
+  }
+  if (K === 'line-line') {
+    const th = angDeg(a.dir, b.dir), par = Math.min(th, 180 - th);
+    if (par < 0.05) { const v = sub(b.a, a.a), d = len(perpTo(v, a.dir)), ft = add(b.a, mul(a.dir, -dot(v, a.dir))); lines.push('paralel kenarlar arası'); return out(`${f2(d)} mm`, add(a.a, mul(a.dir, 0)), add(a.a, perpTo(v, a.dir))); }
+    lines.push(`kenarlar arası açı (tümleri ${f1(180 - par)}°)`); return out(`${f1(par)}°`, A.anchor, B.anchor, 'angle');
+  }
+  if ((a.kind === 'line') && (b.kind === 'circle' || b.kind === 'cyl')) {
+    const th = angDeg(a.dir, b.axis), par = Math.min(th, 180 - th);
+    if (par < 0.05) { const v = sub(b.c, a.a), pv = perpTo(v, a.dir); lines.push('kenardan eksene'); return out(`${f2(len(pv))} mm`, add(b.c, mul(pv, -1)), b.c); }
+    lines.push(`kenar ile eksen arası açı`); return out(`${f1(par)}°`, A.anchor, B.anchor, 'angle');
+  }
+  if (a.kind === 'line' && b.kind === 'plane') {
+    const c = Math.abs(dot(a.dir, b.n));
+    if (c < 1e-3) { const s = dot(b.n, a.a) - b.d; lines.push('düzleme paralel kenar, dik mesafe'); return out(`${f2(Math.abs(s))} mm`, a.a, sub(a.a, mul(b.n, s))); }
+    const th = 90 - Math.acos(Math.min(1, c)) * 180 / Math.PI; lines.push('kenar ile düzlem arası açı'); return out(`${f1(th)}°`, A.anchor, B.anchor, 'angle');
+  }
+  if ((a.kind === 'circle' || a.kind === 'cyl') && (b.kind === 'circle' || b.kind === 'cyl')) {
+    const th = angDeg(a.axis, b.axis), par = Math.min(th, 180 - th), v = sub(b.c, a.c);
+    if (par < 0.05) {
+      const pv = perpTo(v, a.axis), d = len(pv);
+      lines.push(`Ø${f2(2 * a.r)} ↔ Ø${f2(2 * b.r)}`, `merkezler arası ${f2(len(v))} mm`, `kenarlar arası ${f2(d - a.r - b.r)} mm`);
+      if (d < 1e-3) { lines.unshift('eş eksenli'); return out(`${f2(Math.abs(dot(v, a.axis)))} mm`, a.c, b.c); }
+      lines.unshift('paralel eksenler arası'); return out(`${f2(d)} mm`, a.c, add(a.c, pv));
+    }
+    lines.push('eksenler arası açı', `merkezler arası ${f2(len(v))} mm`); return out(`${f1(par)}°`, a.c, b.c, 'angle');
+  }
+  if ((a.kind === 'circle' || a.kind === 'cyl') && b.kind === 'plane') {
+    const s = dot(b.n, a.c) - b.d, c = Math.abs(dot(a.axis, b.n));
+    lines.push(c < 1e-3 ? 'eksenden düzleme (eksen düzleme paralel)' : c > 0.999 ? 'merkezden düzleme (eksen düzleme dik)' : `merkezden düzleme, eksen açısı ${f1(90 - Math.acos(c) * 180 / Math.PI)}°`);
+    return out(`${f2(Math.abs(s))} mm`, a.c, sub(a.c, mul(b.n, s)));
+  }
+  if (K === 'plane-plane') {
+    const c = dot(a.n, b.n);
+    if (Math.abs(c) > 0.9995) {
+      const s = dot(b.n, A.anchor) - b.d; lines.push(c < 0 ? 'karşılıklı paralel yüzeyler arası' : 'paralel yüzeyler arası (aynı yön)');
+      return out(`${f2(Math.abs(s))} mm`, A.anchor, sub(A.anchor, mul(b.n, s)));
+    }
+    const th = angDeg(a.n, b.n); lines.push(`yüzeyler arası açı (normaller arası ${f1(th)}°)`);
+    return out(`${f1(180 - th)}°`, A.anchor, B.anchor, 'angle');
+  }
+  lines.push(`en yakın mesafe (yaklaşık, köşe noktalarından), ${A.info.type} ↔ ${B.info.type}`);
+  return out(`≈ ${f2(near.d)} mm`, near.a, near.b);
+}
+
 const loader = new GLTFLoader();
 const VIEWS = { iso: [1, -1, 0.8], front: [0, -1, 0], back: [0, 1, 0], right: [1, 0, 0], left: [-1, 0, 0], top: [0, 0, 1], bottom: [0, 0, -1] };
 const PALETTE = [0x4e79a7, 0xf28e2b, 0x59a14f, 0xe15759, 0x76b7b2, 0xedc948, 0xb07aa1, 0xff9da7, 0x9c755f, 0xbab0ac];
@@ -71,7 +154,7 @@ class Viewport {
     this.sun = new THREE.DirectionalLight(0xffffff, 1.4); this.sun.position.set(2, 4, 3); sc.add(this.sun, this.sun.target);
     this.ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.22 }));
     this.ground.rotation.x = -Math.PI / 2; this.ground.receiveShadow = true; this.ground.visible = false; sc.add(this.ground);
-    this.world = new THREE.Group(); this.overlay = new THREE.Group(); this.hoverGroup = new THREE.Group(); sc.add(this.world, this.overlay, this.hoverGroup);
+    this.world = new THREE.Group(); this.overlay = new THREE.Group(); this.hoverGroup = new THREE.Group(); this.selGroup = new THREE.Group(); sc.add(this.world, this.overlay, this.hoverGroup, this.selGroup); this.selection = [];
     this.persp = new THREE.PerspectiveCamera(35, 1, 0.0005, 100);
     this.ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, -100, 100);
     this.camera = this.persp;
@@ -97,7 +180,7 @@ class Viewport {
     this.canvas.addEventListener('pointerup', (e) => {
       if (!down || e.button !== 0 || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
       down = null;
-      if (app.mode === 'select') return this.selClick(e);
+      if (app.mode === 'select' || app.mode === 'measure') return this.selClick(e);
       this.onClick(e);
     });
     // laser pointer: drag in "İşaretle" mode, or hold L and move; plus a throttled hover stream
@@ -107,7 +190,7 @@ class Viewport {
       app.hoverVp = this;
       if (!this.stroke && app.laserKey) this.startStroke(e, 'lazer');
       if (this.stroke) return this.addStrokePoint(e);
-      if (app.mode === 'select') { const now = performance.now(); if (now - (this._selT || 0) > 60) { this._selT = now; this.selHover(e); } return; }
+      if (app.mode === 'select' || app.mode === 'measure') { const now = performance.now(); if (now - (this._selT || 0) > 60) { this._selT = now; this.selHover(e); } return; }
       const now = performance.now();
       if (now - this._hoverT > 150) { this._hoverT = now; this.hover(e); }
     });
@@ -565,19 +648,31 @@ class Viewport {
       }
     }
     const step = Math.max(1, Math.ceil(pts.length / 300));
-    return { info, draw: { line: pts.filter((_, i) => i % step === 0 || i === pts.length - 1).map(r3) }, anchor: pts[Math.floor(pts.length / 2)] };
+    const geom = info.circle ? { kind: 'circle', c: info.circle.center, axis: info.circle.axis, r: info.circle.diameter / 2 }
+      : straight ? { kind: 'line', a: pts[0], b: pts[pts.length - 1], dir } : { kind: 'curve' };
+    geom.pts = pts;
+    return { info, geom, draw: { line: pts.filter((_, i) => i % step === 0 || i === pts.length - 1).map(r3) }, anchor: pts[Math.floor(pts.length / 2)] };
   }
-  selectAt(ev) {
+  // Picking engine shared by Seç and Ölç. filter: auto | face | edge | vertex | part
+  selectAt(ev, filter = app.selFilter) {
     if (!this.model) return null;
-    const filter = app.selFilter;
     const r = this.canvas.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
     const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(mx / r.width * 2 - 1, -my / r.height * 2 + 1), this.camera);
     const meshes = this.meshes().filter((o) => o.visible && !this.hidden.has(o.userData.part));
     const on = this.section.axis !== 'none';
     const h = ray.intersectObjects(meshes, false).find((x) => !on || this.clip.distanceToPoint(x.point) >= 0);
     const scr = (pS) => { const p = fromS(pS).project(this.camera); return [(p.x + 1) / 2 * r.width, (1 - p.y) / 2 * r.height]; };
-    if (filter === 'edge') {
-      // nearest visible feature edge on screen (within 10 px); edges hidden behind a surface are skipped
+    const vertexAt = (tol) => {
+      if (!h) return null;
+      const pos = h.object.geometry.attributes.position; let best = null, bd = tol;
+      for (const i of [h.face.a, h.face.b, h.face.c]) {
+        const v = toS(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld)), s = scr(v), d = Math.hypot(s[0] - mx, s[1] - my);
+        if (d < bd) { bd = d; best = v; }
+      }
+      return best && { key: 'v:' + best.map((x) => x.toFixed(3)), info: { type: 'vertex', part: h.object.userData.part, point: r3(best) },
+        draw: { point: r3(best) }, anchor: best, geom: { kind: 'point', p: best, pts: [best] } };
+    };
+    const edgeAt = (tol) => {
       const cands = [];
       for (const o of meshes) {
         const eg = o.userData.edges.geometry.attributes.position, A = new THREE.Vector3(), B = new THREE.Vector3();
@@ -586,40 +681,51 @@ class Viewport {
           if (on && (this.clip.distanceToPoint(A) < 0 && this.clip.distanceToPoint(B) < 0)) continue;
           const a = scr(toS(A)), b = scr(toS(B)), dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1;
           const t = Math.max(0, Math.min(1, ((mx - a[0]) * dx + (my - a[1]) * dy) / L2)), d = Math.hypot(a[0] + t * dx - mx, a[1] + t * dy - my);
-          if (d < 10) cands.push({ d, o, seg: i, p: A.clone().lerp(B, t) });
+          if (d < tol) cands.push({ d, o, seg: i, p: A.clone().lerp(B, t) });
         }
       }
       cands.sort((x, y) => x.d - y.d);
       const camPos = this.camera === this.ortho ? null : this.camera.position;
-      let best = null;
       for (const c of cands.slice(0, 12)) {
         const from = camPos ? camPos.clone() : c.p.clone().add(this.camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(-this.size * 10));
         const dir = c.p.clone().sub(from), dist = dir.length(); dir.normalize();
-        const rc = new THREE.Raycaster(from, dir, 0, dist - this.size * 0.004);
-        const blocked = rc.intersectObjects(meshes, false).some((x) => !on || this.clip.distanceToPoint(x.point) >= 0);
-        if (!blocked) { best = c; break; }
+        const blocked = new THREE.Raycaster(from, dir, 0, dist - this.size * 0.004).intersectObjects(meshes, false).some((x) => !on || this.clip.distanceToPoint(x.point) >= 0);
+        if (!blocked) { const e = this.edgeChain(c.o, c.seg / 2); e.key = `e:${c.o.uuid}:${e.info.length_mm}:${e.anchor}`; return e; }
       }
-      if (!best) return null;
-      const e = this.edgeChain(best.o, best.seg / 2); e.key = `e:${best.o.uuid}:${e.info.length_mm}:${e.anchor}`; return e;
+      return null;
+    };
+    if (filter === 'vertex') return vertexAt(1e9);
+    if (filter === 'edge') return edgeAt(10);
+    if (filter === 'auto') {
+      // edges first; a vertex only where it is the corner (end) of a straight edge, never a tessellation point
+      const e = edgeAt(6);
+      if (e) {
+        if (e.geom.kind === 'line') {
+          const v = vertexAt(8);
+          if (v && [e.geom.a, e.geom.b].some((q) => len(sub(q, v.geom.p)) < 1e-3)) return v;
+        }
+        return e;
+      }
     }
     if (!h) return null;
-    const hit = this.pick({ clientX: ev.clientX, clientY: ev.clientY, altKey: filter !== 'vertex' });
-    if (filter === 'vertex') {
-      const pos = h.object.geometry.attributes.position; let best = null, bd = 1e9;
-      for (const i of [h.face.a, h.face.b, h.face.c]) {
-        const v = toS(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld)), s = scr(v), d = Math.hypot(s[0] - mx, s[1] - my);
-        if (d < bd) { bd = d; best = v; }
-      }
-      return { key: 'v:' + best.map((x) => x.toFixed(3)), info: { type: 'vertex', part: h.object.userData.part, point: r3(best) }, draw: { point: r3(best) }, anchor: best };
-    }
+    const hit = this.pick({ clientX: ev.clientX, clientY: ev.clientY, altKey: true });
     if (filter === 'part') {
-      const part = h.object.userData.part, bb = new THREE.Box3();
-      this.meshes().filter((o) => o.userData.part === part).forEach((o) => bb.expandByObject(o));
+      const part = h.object.userData.part, bb = new THREE.Box3(), pts = [];
+      this.meshes().filter((o) => o.userData.part === part).forEach((o) => {
+        bb.expandByObject(o);
+        const pos = o.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 1500)), v = new THREE.Vector3();
+        for (let i = 0; i < pos.count; i += step) pts.push(toS(v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld)));
+      });
       const mn = toS(bb.min), mx2 = toS(bb.max), lo = mn.map((x, i) => Math.min(x, mx2[i])), hi = mn.map((x, i) => Math.max(x, mx2[i]));
-      return { key: 'p:' + part, info: { type: 'part', part, bbox: { min: lo.map((x) => +x.toFixed(2)), max: hi.map((x) => +x.toFixed(2)) }, size: hi.map((x, i) => +(x - lo[i]).toFixed(2)) }, draw: { part }, anchor: hit.point };
+      return { key: 'p:' + part, info: { type: 'part', part, bbox: { min: lo.map((x) => +x.toFixed(2)), max: hi.map((x) => +x.toFixed(2)) }, size: hi.map((x, i) => +(x - lo[i]).toFixed(2)) },
+        draw: { part }, anchor: hit.point, geom: { kind: 'body', pts } };
     }
     const tris = this.growFace(h.object, h.faceIndex), f = this.faceInfo(h.object, tris, hit);
-    f.key = `f:${h.object.uuid}:${Math.min(...tris)}`; return f;
+    f.key = `f:${h.object.uuid}:${Math.min(...tris)}`;
+    const i = f.info, pts = f.draw.tris;
+    f.geom = i.surface === 'düzlem' ? { kind: 'plane', n: i.normal, d: i.offset_mm, pts }
+      : i.diameter ? { kind: 'cyl', c: i.axis_center, axis: i.axis, r: i.diameter / 2, h: i.height, pts } : { kind: 'surface', pts };
+    return f;
   }
   selDescribe(it) {
     const i = it.info || it;
@@ -646,29 +752,46 @@ class Viewport {
     if (key === this._hoverSelKey) return;
     this._hoverSelKey = key;
     this.hoverGroup.clear();
-    if (it) { this.drawSel(this.hoverGroup, it, 0x2f8cff, 0.35); this.hint.textContent = this.selDescribe(it).replace(/<[^>]+>/g, '') + '  ·  tıkla: seç, Shift: ekle'; }
+    if (it) { this.drawSel(this.hoverGroup, it, 0x2f8cff, 0.35); this.hint.textContent = this.selDescribe(it).replace(/<[^>]+>/g, '') + (app.mode === 'measure' ? '  ·  iki öğe seç' : '  ·  tıkla: seç, Shift: ekle'); }
   }
-  async selClick(e) {
+  // current selection (shared by Seç and Ölç)
+  selClick(e) {
     const it = this.selectAt(e);
-    if (!it) return;
-    let mark = e.shiftKey ? this.strokes.find((g) => g.id === this._lastSelId) : null;
-    const item = { ...it.info, _draw: it.draw, _anchor: r3(it.anchor) };
-    if (mark) { if (mark.items.some((x) => JSON.stringify(x._anchor) === JSON.stringify(item._anchor))) return; mark.items.push(item); }
-    else mark = { id: uid(), kind: 'seçim', items: [item] };
-    this._lastSelId = mark.id;
-    const items = mark.items, parts = {}, feats = {};
-    items.forEach((x) => { parts[x.part] = (parts[x.part] || 0) + 1; });
-    items.forEach((x) => { const k = x.diameter ? `Ø${f2(x.diameter)}` : x.circle ? `kenar Ø${f2(x.circle.diameter)}` : null; if (k) feats[k] = (feats[k] || 0) + 1; });
-    const g = { id: mark.id, kind: 'seçim', design: this.design, rev: this.rev || null, viewport: this.idx,
+    if (!it) { if (!e.shiftKey) this.setSelection([]); return; }
+    let sel = this.selection || [];
+    if (app.mode === 'measure') { if (sel.length >= 2) sel = []; if (!sel.some((x) => x.key === it.key)) sel = [...sel, it]; }
+    else if (e.shiftKey) sel = sel.some((x) => x.key === it.key) ? sel.filter((x) => x.key !== it.key) : [...sel, it];
+    else sel = [it];
+    this.setSelection(sel);
+    if (app.mode === 'measure' && sel.length === 2) this.saveMeasure();
+  }
+  setSelection(sel) {
+    this.selection = sel;
+    this.selGroup.clear();
+    sel.forEach((it) => this.drawSel(this.selGroup, it, 0xff8a00, 0.5));
+    this.selResult = measureEntities(sel);
+    if (app.active === this) app.showSelection();
+    api('/api/pick', { design: this.design, viewport: this.idx, selection: sel.map((x) => x.info), measure: this.selResult && { title: this.selResult.title, lines: this.selResult.lines } });
+  }
+  saveMeasure() {
+    const R = this.selResult; if (!R) return;
+    const m = R.draw.type === 'circle' ? { type: 'circle', center: R.draw.center, axis: R.draw.axis, r: R.draw.r }
+      : R.draw.type === 'label' ? { type: 'label', point: R.draw.point } : { type: R.draw.type === 'angle' ? 'angle' : 'dist', a: R.draw.a, b: R.draw.b };
+    this.addMeasure({ ...m, text: R.title, detail: R.lines.join(' · ') });
+    if (app.active === this) app.showSelection();
+  }
+  async markSelection() {
+    const sel = this.selection || []; if (!sel.length) return;
+    const items = sel.map((x) => ({ ...x.info, _draw: x.draw, _anchor: r3(x.anchor) })), parts = {}, feats = {};
+    items.forEach((x) => { parts[x.part] = (parts[x.part] || 0) + 1; const k = x.diameter ? `Ø${f2(x.diameter)}` : x.circle ? `kenar Ø${f2(x.circle.diameter)}` : null; if (k) feats[k] = (feats[k] || 0) + 1; });
+    const g = { id: uid(), kind: 'seçim', design: this.design, rev: this.rev || null, viewport: this.idx,
       shape: items.length === 1 ? this.selDescribe(items[0]).replace(/<[^>]+>/g, '') : `${items.length} öğe: ${Object.entries(items.reduce((m, x) => ((m[x.type] = (m[x.type] || 0) + 1), m), {})).map(([t, c]) => `${c} ${{ face: 'yüzey', edge: 'kenar', vertex: 'nokta', part: 'parça' }[t]}`).join(', ')}`,
-      selection: items.map(({ _draw, _anchor, ...x }) => x), parts, features_touched: feats,
-      points: items.map((x) => x._anchor), draw: items.map((x) => ({ d: x._draw, a: x._anchor })), items, camera: this.camState() };
-    const local = this.strokes.find((x) => x.id === g.id);
-    if (local) Object.assign(local, g, { world: g.points }); else this.strokes.push({ ...g, n: '…', world: g.points });
-    this.drawOverlay();
+      selection: items.map(({ _draw, _anchor, ...x }) => x), measurement: this.selResult ? { title: this.selResult.title, lines: this.selResult.lines } : null,
+      parts, features_touched: feats, points: items.map((x) => x._anchor), draw: items.map((x) => ({ d: x._draw, a: x._anchor })), camera: this.camState() };
     const { n } = await api('/api/gesture', g);
+    this.setSelection([]);
     await this.loadGestures();
-    $('#sel').innerHTML = `<b>✎${n}</b> ${items.map((x) => this.selDescribe(x)).join('<br>')}`;
+    $('#sel').innerHTML = `<b>✎${n}</b> işaret olarak kaydedildi; Claude okuyabilir.`;
   }
 
   // ---------------------------------------------------------------- laser pointer
@@ -904,7 +1027,7 @@ function disposeTree(o) { o.traverse((c) => { c.geometry?.dispose(); (Array.isAr
 
 // =====================================================================================
 const app = {
-  viewports: [], active: null, layout: 1, sync: false, mode: 'look', mtool: 'dist', selFilter: 'face', showResolved: false, designs: [], lastHit: null,
+  viewports: [], active: null, layout: 1, sync: false, mode: 'look', mtool: 'dist', selFilter: 'auto', showResolved: false, designs: [], lastHit: null,
   grid: Object.assign($('#grid'), { className: 'l1' }),
 
   addViewport() { const v = new Viewport(this.viewports.length); this.viewports.push(v); this.grid.appendChild(v.el); v.resize(); return v; },
@@ -1015,12 +1138,23 @@ const app = {
     if (!fb.children.length) fb.innerHTML = '<span class="muted">yok</span>';
     $('#report').textContent = v.build.report || v.build.error || '';
   },
+  showSelection() {
+    const v = this.active, box = $('#sel'); if (!v) return;
+    const sel = v.selection || [], R = v.selResult;
+    if (!sel.length) { box.innerHTML = '<span class="muted">Seç (S) ya da Ölç (M) ile bir öğeye tıkla.</span>'; return; }
+    box.innerHTML = `<ol class="list">${sel.map((x) => `<li>${v.selDescribe(x)}</li>`).join('')}</ol>` +
+      (R ? `<div class="result"><b>${esc(R.title)}</b>${R.lines.map((l) => `<div class="meta">${esc(l)}</div>`).join('')}</div>` : '') +
+      `<div class="selbtns"><button id="sbMeasure" title="Ölçüyü modele ve Ölçüler listesine ekle">📏 Ölçüyü kaydet</button><button id="sbMark" title="Claude'a numaralı işaret olarak gönder">✎ İşaret yap</button><button id="sbClear">Temizle</button></div>`;
+    $('#sbMeasure').onclick = () => v.saveMeasure();
+    $('#sbMark').onclick = () => v.markSelection();
+    $('#sbClear').onclick = () => v.setSelection([]);
+  },
   setMode(m) {
     this.mode = m; this.viewports.forEach((v) => { v.pending = []; v.drawOverlay(); });
     document.querySelectorAll('#modes button[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
     const hint = { look: 'Sol tık: seç · sürükle: döndür · sağ tık: kaydır · tekerlek: yakınlaş · mm, Z yukarı',
-      measure: { dist: 'Mesafe: iki nokta · köşe/kenara yapışır, Alt ile serbest', diam: 'Çap: deliğe/silindire tıkla · ya da kenarda 3 nokta', angle: 'Açı: iki yüzeye tıkla' }[this.mtool],
-      select: 'Seç: üzerine gel, tıkla · Shift ile ekle · filtre: parça / yüzey / kenar / nokta', note: 'Not: modelde bir noktaya tıkla', point: 'İşaretle: modelin üstüne çiz, bir bölgeyi çevrele · her yerde L basılıyken fare lazer olur' }[m];
+      measure: 'Ölç: iki öğe seç (nokta, kenar, yüzey, parça) · tek öğe: Ø / boy / alan · ölçü kendiliğinden kaydedilir',
+      select: 'Seç: tıkla · Shift ile ekle/çıkar · iki öğe seçince ölçü yan panelde · Esc: temizle', note: 'Not: modelde bir noktaya tıkla', point: 'İşaretle: modelin üstüne çiz, bir bölgeyi çevrele · her yerde L basılıyken fare lazer olur' }[m];
     this.viewports.forEach((v) => { v.controls.enabled = m !== 'point'; v.hoverGroup.clear(); v._hoverSelKey = null; });
     this.viewports.forEach((v) => (v.hint.textContent = hint));
   },
@@ -1067,7 +1201,7 @@ const app = {
     }, 250);
   },
 };
-window.app = app;
+window.app = app; window.measureEntities = measureEntities;
 
 function md(src) {
   const inline = (s) => esc(s).replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (m, a, u) => `<img alt="${a}" src="${/^(https?:|data:|\/)/.test(u) ? u : '/file/' + u}">`)
@@ -1096,8 +1230,8 @@ function dragPanel(card) {
 document.querySelectorAll('#layouts button[data-layout]').forEach((b) => (b.onclick = () => app.setLayout(+b.dataset.layout)));
 $('#sync').onclick = () => { app.sync = !app.sync; $('#sync').classList.toggle('on', app.sync); if (app.sync) app.syncFrom(app.active); app.pushState(); };
 document.querySelectorAll('#modes button[data-mode]').forEach((b) => (b.onclick = () => app.setMode(b.dataset.mode)));
-$('#sfilter').onchange = (e) => { app.selFilter = e.target.value; app.setMode('select'); };
-$('#mtool').onchange = (e) => { app.mtool = e.target.value; app.setMode('measure'); };
+$('#sfilter').onchange = (e) => { app.selFilter = e.target.value; if (app.mode !== 'measure') app.setMode('select'); else app.setMode('measure'); };
+
 document.querySelectorAll('#views button[data-view]').forEach((b) => (b.onclick = () => app.active.setView({ view: b.dataset.view, fit: true })));
 $('#fit').onclick = () => app.active.setView({ fit: true });
 $('#ortho').onclick = () => { app.active.useCamera(app.active.camera !== app.active.ortho); app.pushState(); };
@@ -1136,9 +1270,10 @@ window.addEventListener('keydown', (e) => {
   if (t.tagName === 'SELECT' || t.tagName === 'INPUT') t.blur();
   const k = keyOf(e), v = app.active;
   if (k === 'l') { if (!e.repeat) { app.laserKey = true; app.viewports.forEach((x) => (x.controls.enabled = false)); } return; }
-  if (k === 'escape') app.setMode('look'); else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
+  if (k === 'escape') { if (v.selection?.length) { v.setSelection([]); return; } app.setMode('look'); }
+  else if (k === 'enter' && v.selection?.length) v.markSelection(); else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
   else if (k === 'i') app.setMode('point');
-  else if (k === 's') { if (app.mode === 'select') { const fs = ['face', 'edge', 'vertex', 'part']; app.selFilter = fs[(fs.indexOf(app.selFilter) + 1) % fs.length]; $('#sfilter').value = app.selFilter; app.viewports.forEach((x) => { x.hoverGroup.clear(); x._hoverSelKey = null; }); } else app.setMode('select'); }
+  else if (k === 's') { if (app.mode === 'select' || app.mode === 'measure') { const fs = ['auto', 'face', 'edge', 'vertex', 'part']; app.selFilter = fs[(fs.indexOf(app.selFilter) + 1) % fs.length]; $('#sfilter').value = app.selFilter; app.viewports.forEach((x) => { x.hoverGroup.clear(); x._hoverSelKey = null; }); } else app.setMode('select'); }
   else if (k === 'f') v.setView({ fit: true }); else if (k === 'o') $('#ortho').click();
   else if (k === 'd') { const ms = ['shaded', 'plain', 'render', 'wire', 'xray']; v.setDisplay({ mode: ms[(ms.indexOf(v.display.mode) + 1) % ms.length] }); }
   else if ('1234'.includes(k)) v.setView({ view: ['iso', 'front', 'right', 'top'][+k - 1], fit: true });

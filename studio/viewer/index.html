@@ -24,15 +24,10 @@
   <span class="sep"></span>
   <div class="group" id="modes">
     <button data-mode="look" class="on" title="Gez / seç (Esc)">Gez</button>
-    <button data-mode="measure" title="Ölç (M)">Ölç</button>
-    <select id="mtool" title="Ölçü türü">
-      <option value="dist">Mesafe</option>
-      <option value="diam">Çap / daire</option>
-      <option value="angle">Açı</option>
-    </select>
-    <button data-mode="select" title="Seç (S) · tekrar S: filtreyi değiştir">Seç</button>
+    <button data-mode="measure" title="Ölç (M): iki öğe seç, ölçü kaydedilir">Ölç</button>
+    <button data-mode="select" title="Seç (S) · tekrar S: filtreyi değiştir · Enter: işaret yap">Seç</button>
     <select id="sfilter" title="Seçim filtresi">
-      <option value="face">Yüzey</option><option value="edge">Kenar</option><option value="vertex">Nokta</option><option value="part">Parça</option>
+      <option value="auto">Otomatik</option><option value="face">Yüzey</option><option value="edge">Kenar</option><option value="vertex">Nokta</option><option value="part">Parça</option>
     </select>
     <button data-mode="note" title="Noktaya not bırak (N)">Not</button>
     <button data-mode="point" title="Modelin üstüne çizerek göster (I) · her modda L basılıyken fare lazer olur">✎ İşaretle</button>
@@ -79,7 +74,7 @@
 </main>
 <aside id="side">
   <section>
-    <h3>Seçim</h3>
+    <h3>Seçim ve ölçü</h3>
     <div id="sel" class="mono muted">Modele tıkla.</div>
   </section>
   <section>

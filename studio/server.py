@@ -483,7 +483,8 @@ def t_resolve_note(a):
 
 def t_get_selection(a):
     vps = hub.state.get("viewports") or []
-    return {"last_pick": hub.selection.get("pick"), "last_pick_at": hub.selection.get("at"),
+    return {"current_selection": hub.selection.get("selection"), "selection_measure": hub.selection.get("measure"),
+            "last_pick": hub.selection.get("pick"), "last_pick_at": hub.selection.get("at"),
             "measures": {v.get("index"): v.get("measures") for v in vps if v.get("measures")},
             "recent_events": hub.events[-10:]}
 
@@ -637,7 +638,7 @@ TOOLS = [
      {"design": DES, "status": {"type": "string", "enum": ["open", "resolved", "all"]}}),
     ("resolve_note", t_resolve_note, "Mark a user note as done, with a short reply shown to the user.",
      {"design": DES, "id": {"type": "string"}, "reply": {"type": "string"}}),
-    ("get_selection", t_get_selection, "The point the user last clicked, the measurements in each viewport and recent user events.", {}),
+    ("get_selection", t_get_selection, "What the user has selected right now (faces/edges/vertices/parts with their numbers) and the measurement between them, the saved measurements in each viewport and recent user events.", {}),
     ("eval_js", t_eval_js,
      "Escape hatch: run async JavaScript in the viewer page with (app, THREE, vp, helpers{toS,fromS}); return a JSON-able value. "
      "app.viewports[i] has scene, camera, controls, model, measures. Use for anything the other tools cannot do.",

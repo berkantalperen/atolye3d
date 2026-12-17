@@ -74,3 +74,8 @@ dialog { border:1px solid var(--line); border-radius:8px; padding:12px; width:36
 dialog textarea { width:100%; font:inherit; margin:8px 0; }
 dialog menu { display:flex; justify-content:flex-end; gap:6px; margin:0; padding:0; }
 .lbl.ink { border-color:#ff2d55; color:#ff2d55; font-weight:600; }
+.result { margin:6px 0; padding:6px 8px; background:#fff4e6; border-left:3px solid #ff8a00; border-radius:4px; font-family:system-ui, sans-serif; }
+.result b { font-size:15px; }
+.selbtns { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; font-family:system-ui, sans-serif; }
+.selbtns button { font-size:12px; padding:2px 8px; }
+#sel .list li { cursor:default; margin-bottom:2px; }
