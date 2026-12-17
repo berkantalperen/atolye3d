@@ -1,13 +1,16 @@
 units("mm")
-# Pearl C | hollow spindle, dimensions in mm
-edge = 150
-corner = 10
+# @anim open_deg 0 180 2.5s ease-in-out
+# @anim spin_deg 0 360 6s linear
+# Pearl C | hollow spindle. Body origin is the common yaw and winding centre.
+edge = 200
+corner = 12
 wall = 4
-window_d = 104
-pearl_d = 110
+window_d = 130
+pearl_d = 160
 skin = 3
-mouth_d = 72
-depth = 38
+mouth_d = 95
+lip = 5
+gap = 1.5
 case_d = 42
 case_h = 12
 pad_w = 36
@@ -16,92 +19,107 @@ pad_d = 30
 open_deg = 0
 spin_deg = 0
 drawer = 0
-# 0..180 command maps to 0..180 shelf or 90..180 drawer.
 yaw = 90*drawer + open_deg*(1-drawer/2)
 R = pearl_d/2
 M = mouth_d/2
+W = window_d/2
+face = -R
+centre = face+edge/2
 def install(m) = m | rot(-90*drawer,0,0)
 def turn(m) = m | rot(0,0,yaw) | rot(-90*drawer,0,0)
 def wind(m) = m | rot(0,spin_deg,0) | rot(0,0,yaw) | rot(-90*drawer,0,0)
-def ring(a,b,l,h) = revolve([(a,l),(b,l),(b,h),(a,h),(a,l)],segs=128) | rot(-90,0,0)
-def drum(r,l,h) = cyl(r,h-l,axis=y,segs=112,at=(0,(h+l)/2,0))
+def lathe(p) = revolve(p,segs=128) | rot(-90,0,0)
+def arc(x,y,r,a,b,n) = [(x+r*cos((a+(b-a)*i/n)*pi/180),y+r*sin((a+(b-a)*i/n)*pi/180)) for i in range(n+1)]
+def ring(a,b,l,h) = lathe([(a,l),(b,l),(b,h),(a,h),(a,l)])
+def drum(r,l,h) = cyl(r,h-l,axis=y,segs=128,at=(0,(h+l)/2,0))
 def dark(m) = m | mat("Basalt",color=(0.085,0.093,0.108),metallic=0.22,roughness=0.56) | smooth(32)
 def steel(m) = m | mat("Nickel",color=(0.58,0.61,0.64),metallic=0.82,roughness=0.29) | smooth(32)
 def gold(m) = m | mat("Champagne",color=(0.78,0.60,0.36),metallic=0.72,roughness=0.31) | smooth(32)
-# Rear cap lifts away at the tangent line. Two magnetic key strips.
+def pearl(m) = m | mat("Nacre",color=(0.966,0.949,0.905),roughness=0.23,metallic=0.08) | smooth(38)
+def suede(m) = m | mat("Suede",color=(0.32,0.235,0.175),roughness=0.94) | smooth(35)
+# Offset the case only. Front tangent at -80, service cap at +120.
 _outer = box(edge,edge,edge) | bevel(all,corner,segs=8)
 _inside = box(edge-2*wall,edge-2*wall,edge-2*wall) | bevel(all,corner-wall,segs=8)
-_shell = _outer | cut(_inside)
-_port = revolve([(0,-79),(window_d/2+4,-79),(window_d/2,-74),(window_d/2,-69),(0,-69)],segs=128) | rot(-90,0,0)
-_body = _shell | cut(box(170,30,170,at=(0,80,0))) | cut(_port)
-_lid = _shell | intersect(box(170,30,170,at=(0,80.35,0)))
-_shade = ring(52,54,-71,-58)
+_shell = _outer | cut(_inside) | move(0,centre,0)
+_body = _shell | cut(box(220,30,220,at=(0,123,0))) | cut(drum(W+4,face-2,face+6))
+_lid = _shell | intersect(box(220,30,220,at=(0,123.35,0)))
 kup = dark(install(_body))
-siper = dark(install(_shade))
-_keys = [box(2,11,22,at=(x,65.5,0)) | bevel(all,0.6,segs=3) for x in [-68.6,68.6]]
-_cap = _lid | add(_keys)
-kapak = dark(install(_cap))
-# Dome lathed in one piece with its rolled equator and drive land.
-def arc(r) = [(r*sin(i*pi/96),-r*cos(i*pi/96)) for i in range(48)]
-_profile = arc(R) + [(R,0),(R-0.45,0.65),(49,0.65),(49,6),(48.5,6.5),(M+2,6.5),(M+1,5.5),(M+1,-1),(R-skin,-1)] + [((R-skin)*sin((47-i)*pi/96),-(R-skin)*cos((47-i)*pi/96)) for i in range(48)]
-_cup = revolve(_profile,segs=128) | rot(-90,0,0) | rot(0,53.130102354,0)
-inci = wind(_cup) | mat("Nacre",color=(0.966,0.949,0.905),roughness=0.24,metallic=0.08) | smooth(38)
-_bin = revolve([(0,6-depth-2),(M+0.8,6-depth-2),(M+1,6-depth),(M+1,5.5),(M,5.5),(M,6-depth),(0,6-depth)],segs=128) | rot(-90,0,0)
-astar = wind(_bin) | mat("Suede",color=(0.33,0.28,0.24),roughness=0.94) | smooth()
+_keys = [box(2,11,22,at=(x,108.5,0)) | bevel(all,0.6,segs=3) for x in [-95,95]]
+kapak = dark(install(_lid | add(_keys)))
+# R1 return tangent to the swept sphere. 0.025 mm allowance for polygon chords.
+throat = -sqrt((R+gap+1.025)*(R+gap+1.025)-(W+1)*(W+1))
+_bezel = lathe(arc(W+1,face+0.6,1,270,180,10)+arc(W+1,throat,1,180,90,12)+[(W+3,throat+1),(W+4,throat),(W+4,face+0.3),(W+3.3,face-0.4),(W+1,face-0.4)])
+siper = gold(install(_bezel))
+# Concentric rear hemisphere continues forward to the bezel. Lower spindle port.
+_shadow = lathe(arc(0,0,81.8,-35,90,112)+arc(0,0,83.4,90,-35,112)+[(81.8*cos(35*pi/180),-81.8*sin(35*pi/180))])
+    | cut(cyl(24,30,at=(0,0,-85),segs=128))
+golge_kabuk = dark(install(_shadow))
+# Rolled equator, friction land and R5 mouth are one spinning shell.
+_profile = arc(0,0,R,-90,0,96)+arc(R-1.5,0,1.5,7.5,90,11)+[(64,1.5),(64,6),(52.5,6),(52.5,19)]+arc(M+lip,14,lip,97.5,180,11)+[(M,-1),(R-skin,-1)]+arc(0,0,R-skin,-1.875,-90,94)
+inci = pearl(wind(lathe(_profile)))
+_bin = lathe([(0,-30),(M,-30),(M,14)]+arc(M,12,2,100,180,8)+arc(M-8,-22,6,0,-90,12)+[(0,-28)])
+astar = suede(wind(_bin))
+# Watch subassembly translated along the local spindle, before either rotation.
+def present(m) = wind(m | move(0,5,0))
 _pad = box(pad_w,pad_d,pad_h,at=(0,-15,0)) | bevel(all,11,segs=8)
-yastik = wind(_pad) | mat("Cashmere",color=(0.69,0.59,0.48),roughness=0.92) | smooth()
+yastik = present(_pad) | mat("Cashmere",color=(0.69,0.59,0.48),roughness=0.92) | smooth()
 _band = box(19,34,54,at=(0,-15,0)) | bevel(all,7,segs=6) | cut(_pad | scale(1.01,1.01,1.01) | move(0,0.15,0)) | cut(box(25,12,38,at=(0,6,0)))
-_case = drum(case_d/2,0,case_h) | bevel(all,0.5,segs=3) | cut(drum(18,11,14))
+_case = drum(case_d/2,0,case_h) | bevel(all,0.45,segs=3) | cut(drum(18,11,14))
     | add([box(3.6,6,8,at=(x,3,z)) | bevel(all,1,segs=3) for (x,z) in [(-9.7,20),(9.7,20),(-9.7,-20),(9.7,-20)]])
     | add(cyl(3,3,axis=x,at=(-22,6,0),segs=40))
 _leather = _band | cut(_case | scale(1.012,1.012,1.012) | move(0,-0.15,0))
-kayis = dark(wind(_leather))
-saat = steel(wind(_case))
-kadran = wind(drum(17.95,11,11.4)) | mat("Midnight",color=(0.035,0.105,0.14),roughness=0.32) | smooth()
+kayis = dark(present(_leather))
+saat = steel(present(_case))
+kadran = present(drum(17.95,11,11.4)) | mat("Midnight",color=(0.035,0.105,0.14),roughness=0.32) | smooth()
 _marks = [box(0.85,0.4,2.9,at=(0,11.6,15.4)) | rot(0,i*30,0) for i in range(12)]
 _hands = drum(1.3,11.4,12.3) | add(box(1.35,0.35,10,at=(0,11.6,5)) | rot(0,55,0)) | add(box(0.85,0.28,14,at=(0,12.02,7)) | rot(0,-60,0))
 _chapter = ring(16.6,17.2,11.4,11.8) | add(_marks)
-indeks = gold(wind(_chapter))
-ibre = gold(wind(_hands))
-# Suede bolster grips the pillow at both flanks. Top/bottom scoops for fingers.
-_grip = drum(36,-32,-5) | cut(box(36,32,59,at=(0,-18,0))) | cut(box(80,32,60,at=(0,-18,45))) | cut(box(80,32,60,at=(0,-18,-45)))
-_left = _grip | intersect(box(40,40,40,at=(-20,-18,0)))
-_right = _grip | intersect(box(40,40,40,at=(20,-18,0)))
-sol = wind(_left) | mat("Suede",color=(0.33,0.28,0.24),roughness=0.94) | smooth()
-sag = wind(_right) | mat("Suede",color=(0.33,0.28,0.24),roughness=0.94) | smooth()
-# Annular spindle leaves the centre clear. Bearing cartridge includes both races.
-mil = steel(wind(ring(38,41,6.5,13.5)))
-rulman = steel(turn(ring(41,47,8.5,15)))
-# Rear yoke and motor saddle. Roller contact at (29.4,3.5,-39.2).
-_yoke = ring(39,48,15,19) | add(box(30,4,17,at=(0,17,-49.5))) | add(box(33,4,17,at=(25,17,-43)))
-    | cut(cyl(6,8,axis=y,at=(33,17,-44),segs=64))
-tasiyici = dark(turn(_yoke))
-_fascia = revolve([(38,19),(54,19),(54,20),(53,21),(39,21),(38,20),(38,19)],segs=128) | rot(-90,0,0)
-    | cut(cyl(6.4,6,axis=y,at=(33,20,-44),segs=64))
-cerceve = dark(turn(_fascia))
-fileto = gold(turn(ring(39.3,40.6,21,22.3)))
-_motor = cyl(6,25,axis=y,at=(33,26.5,-44),segs=64)
-sargi_motor = dark(turn(_motor))
-_drive = cyl(6,3.5,axis=y,segs=96) | rot(0,53.130102354-spin_deg*49/6,0) | move(33,3.5,-44)
-teker = dark(turn(_drive))
-_pin = cyl(1.5,8.75,axis=y,segs=40) | rot(0,53.130102354-spin_deg*49/6,0) | move(33,9.625,-44)
-aks = steel(turn(_pin))
-# Direct drive pancake motor, integral thrust bearing, rotating magnetic disc.
-# Flexible power loop around the base hub, limited to +/-200 deg, no slip ring.
-_base = cyl(35,4,at=(0,0,-60),segs=128) | bevel(all,0.6,segs=3)
-tabla = dark(turn(_base))
-gobek = steel(turn(cyl(6,7,at=(0,0,-65.5),segs=64)))
-yatak = steel(install(pipe(12,6,7,at=(0,0,-67.5),segs=64)))
-_stator = pipe(34,12,7,segs=128,at=(0,0,-67.5))
-donus_motor = dark(install(_stator))
-_board = box(43,1.6,23,at=(0,70.2,-41)) | bevel(all,0.5,segs=2)
+indeks = gold(present(_chapter))
+ibre = gold(present(_hands))
+# Soft cheeks contact the pillow at x = +/-18, leaving finger wells.
+def cheek(x) = box(21,29,41,at=(x,-13.5,0)) | bevel(all,9,segs=7)
+sol = suede(wind(cheek(-28.5)))
+sag = suede(wind(cheek(28.5)))
+# Hollow spindle and sealed bearing cartridge. Yoke doubles as a wraparound drive cover.
+mil = dark(wind(ring(52.5,55,6,13)))
+rulman = dark(turn(ring(55,60,8,15)))
+_cover = lathe([(54.2,15),(75.8,15),(75.8,3.2),(77.5,3.2),(77.5,16)]+arc(74.5,16,3,7.5,90,11)+[(54.2,19),(54.2,15)])
+_neck = box(20,8,12,at=(0,12,-76)) | bevel(all,1,segs=3)
+tasiyici = pearl(turn(_cover | add(_neck)))
+fileto = gold(turn(ring(54.6,55.8,19,20.25)))
+# Friction roller at radius 69, compact axial motor behind the cover.
+sargi_motor = dark(turn(cyl(6,7,axis=y,at=(69*sin(36.5625*pi/180),11.5,-69*cos(36.5625*pi/180)),segs=64)))
+def roller(r,l,h) = cyl(r,h-l,axis=y,segs=96) | rot(0,53.4375-spin_deg*64/5,0) | move(69*sin(36.5625*pi/180),(l+h)/2,-69*cos(36.5625*pi/180))
+teker = dark(turn(roller(5,3.2,6)))
+aks = steel(turn(roller(1.5,6,8)))
+# Magnetic turntable, integral thrust bearing and limited-travel flex feed.
+tabla = dark(turn(cyl(22,4,at=(0,0,-84),segs=128) | bevel(all,0.45,segs=3)))
+gobek = steel(turn(cyl(6,8,at=(0,0,-90),segs=64)))
+yatak = steel(install(pipe(12,6,8,at=(0,0,-92),segs=64)))
+donus_motor = dark(install(pipe(34,12,8,segs=128,at=(0,0,-92))))
+_board = box(43,1.6,23,at=(0,115.2,-41)) | bevel(all,0.5,segs=2)
 pcb = install(_board) | mat("FR4",color=(0.05,0.23,0.19),roughness=0.6)
-cip = dark(install(box(12,2,12,at=(0,68.4,-41))))
+cip = dark(install(box(12,2,12,at=(0,113.4,-41))))
 
-# Verification in mm: Sculta clearance(a,b), pose order (open,spin,drawer).
-# (0,0,0), (0,90,0), (0,180,0), (0,270,0), (180,0,0), (0,0,1).
-# Minimum over these poses: inci to kup/kapak >=16, siper >=22.88, cip >=20.95,
-# tabla >=3, rulman 2. mil to tasiyici 1.5. tabla to donus_motor 2, gobek to kup 2.
-# tasiyici to kup >=13, sargi_motor to siper >=19 and cip >=29.5, cerceve to siper >=20.31.
-# inci/teker tangent by design, bearing fits and mounting seats are contact interfaces.
-# The drawer's horizontal axis presents the rim edge-on, not a full circular dome.
+# Verification in mm, Sculta clearance(a,b), 27 watertight parts in each pose.
+# Both rotations preserve (0,0,0). Dial centre (0,16,0) becomes (0,-16,0)
+# at 180 deg, on the window axis. Drawer rotates the entire assembly about X.
+# open spin drawer    inci/siper   inci/golge_kabuk   tasiyici/siper
+#    0    0    0         1.5272         1.7956            52.3259
+#   45    0    0         1.5094         1.7716             3.1998
+#   90    0    0         1.5102         1.7715             2.3370
+#  135    0    0         1.5116         1.7715             2.3440
+#  180    0    0        32.3909         1.7956            29.5417
+#    0   90    0         1.5272         1.7956            52.3259
+#    0  180    0         1.5272         1.7956            52.3259
+#    0  270    0         1.5272         1.7956            52.3259
+#    0    0    1         1.5102         1.7715             2.3370
+# R80 sweep stays concentric. Once the equator clears the rim the flat face
+# recedes, so clearance to the remaining half necessarily increases.
+# Other clearance() minima across the same poses:
+# inci to kup 16, kapak 36, cip 37.7259, tasiyici 1.6995, rulman/sargi_motor/tabla 2.
+# tasiyici to kup 14, golge_kabuk 2.5767, mil 2, teker 1.7980, aks 5.2980.
+# tabla to golge_kabuk 3.1216, yatak/donus_motor 2. gobek to kup 2, donus_motor 5.9982.
+# saat to siper 53.5566, astar to golge_kabuk 25.5910.
+# Roller traction, bearing seats and mounts are intentional contact interfaces.
+# Render review: shelf front and iso at 0, 90 and 180 degrees.
