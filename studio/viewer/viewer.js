@@ -1029,17 +1029,20 @@ class Viewport {
   tickAnim() {
     const a = this.anim; if (!a) return;
     if (a.playing) {
-      const now = performance.now(), dt = (now - a.last) / 1000; a.last = now;
+      const now = performance.now(), dt = Math.min(0.1, Math.max(0, (now - a.last) / 1000)); a.last = now;  // hidden tab: no jump
       a.pos += a.dir * dt / a.seconds;
-      if (a.pos > 1) { if (a.loop === 'pingpong') { a.pos = 2 - a.pos; a.dir = -1; } else if (a.loop === 'loop') a.pos -= 1; else { a.pos = 1; a.playing = false; } }
-      if (a.pos < 0) { if (a.loop === 'pingpong') { a.pos = -a.pos; a.dir = 1; } else a.pos = 0; }
+      if (a.loop === 'pingpong') {
+        // fold onto [0,1] whatever the overshoot; direction follows the half of the period we are in
+        const p = ((a.pos % 2) + 2) % 2; a.dir = p > 1 ? -1 : 1; a.pos = p > 1 ? 2 - p : p;
+      } else if (a.loop === 'loop') a.pos = ((a.pos % 1) + 1) % 1;
+      else if (a.pos >= 1 || a.pos <= 0) { a.pos = Math.max(0, Math.min(1, a.pos)); a.playing = false; this.syncAnimBar(); }
     }
     this.showFrame();
   }
   showFrame() {
-    const a = this.anim; if (!a) return;
-    const i = Math.round(a.pos * (a.scenes.length - 1));
-    if (i !== a.idx) { if (a.idx >= 0) a.scenes[a.idx].visible = false; a.scenes[i].visible = true; a.idx = i; this.syncAnimBar(); }
+    const a = this.anim; if (!a || !a.scenes.length) return;
+    const n = a.scenes.length, i = Math.max(0, Math.min(n - 1, Math.round((Number.isFinite(a.pos) ? a.pos : 0) * (n - 1))));
+    if (i !== a.idx) { if (a.idx >= 0 && a.scenes[a.idx]) a.scenes[a.idx].visible = false; a.scenes[i].visible = true; a.idx = i; this.syncAnimBar(); }
   }
   syncAnimBar() {
     const a = this.anim; if (!a) return;
