@@ -449,7 +449,7 @@ class Viewport {
     if (tool === 'dist') {
       const [a, b] = P, d = sub(b, a), dist = len(d), extra = [];
       const n1 = H[0].normal, n2 = H[1].normal, fa = H[0].feature, fb = H[1].feature;
-      if (Math.abs(dot(n1, n2)) > 0.999) extra.push(`yüzeyler arası (dik) ${f2(Math.abs(dot(d, n1)))} mm`);
+      if (fa?.type === 'plane' && fb?.type === 'plane' && Math.abs(dot(n1, n2)) > 0.999) extra.push(`yüzeyler arası (dik) ${f2(Math.abs(dot(d, n1)))} mm`);
       if (fa?.type === 'cylinder' && fb?.type === 'cylinder' && Math.abs(dot(fa.axis, fb.axis)) > 0.999) {
         const cc = sub(fb.center, fa.center), perp = sub(cc, mul(fa.axis, dot(cc, fa.axis)));
         extra.push(`eksenler arası ${f2(len(perp))} mm (Ø${f2(fa.diameter)} ↔ Ø${f2(fb.diameter)})`);
