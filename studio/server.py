@@ -496,7 +496,7 @@ def t_get_gestures(a):
             g["read"] = True
         hub.save_gestures()
     hub.broadcast({"type": "gestures", "design": name})
-    slim = [{k: v for k, v in g.items() if k not in ("screen_path", "read")} for g in gs]
+    slim = [{k: v for k, v in g.items() if k not in ("screen_path", "read", "draw", "items")} for g in gs]
     return {"design": name, "gestures": slim,
             "info": "Kullanıcı bunları ✎n numarasıyla anar. İşi bitince clear_gestures ile sil."}
 
@@ -813,12 +813,18 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
             if path == "/api/gesture":
                 with hub.lock:
-                    n = 1 + max([g["n"] for g in hub.gestures if g["design"] == body.get("design")] or [0])
-                    g = {**body, "n": n, "read": False, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
-                    hub.gestures = (hub.gestures + [g])[-200:]
+                    old = next((g for g in hub.gestures if g["id"] == body.get("id")), None)
+                    if old:  # Shift-click added to an existing selection mark
+                        n = old["n"]
+                        old.update({**body, "n": n, "read": False, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                        g = old
+                    else:
+                        n = 1 + max([g["n"] for g in hub.gestures if g["design"] == body.get("design")] or [0])
+                        g = {**body, "n": n, "read": False, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+                        hub.gestures = (hub.gestures + [g])[-200:]
                     hub.save_gestures()
                 hub.event({"type": "gesture", "design": body.get("design"), "n": n,
-                           "gesture": {k: v for k, v in g.items() if k not in ("screen_path", "points")}})
+                           "gesture": {k: v for k, v in g.items() if k not in ("screen_path", "points", "draw", "items")}})
                 hub.broadcast({"type": "gestures", "design": body.get("design")})
                 return self._send(200, {"n": n})
             if path == "/api/gestures/clear":

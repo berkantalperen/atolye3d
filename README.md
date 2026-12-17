@@ -33,6 +33,7 @@ Sadece Python 3 standart kütüphanesi ve Sculta gerekir. three.js tarayıcıda 
 | Ölçüm (M) | **Mesafe**: köşe ve kenarlara yapışır (Alt ile serbest); paralel yüzeylerde dik mesafe, iki delikte eksenler arası mesafe de verilir. **Çap**: deliğe/silindire tıkla (Sculta'nın silindir tanıması, tam değer) ya da kenarda 3 nokta. **Açı**: iki yüzey. Ölçüler yan panelde listelenir. |
 | Delikler | yan panelde tüm delik/silindirler çaplarına göre gruplu; tıklayınca modelde işaretlenir |
 | ✎ İşaretle (I) / L | modelin üstüne çizerek göster: **L** basılıyken fare lazer olur, ya da İşaretle modunda sürükle. Her çizim numaralı bir işaret (✎1, ✎2 …) olarak modelde kalır; Claude yolu, üzerinden geçtiği parça/delik/yüzeyleri ve çevrelenen bölgenin içini okur. "✎2'yi incelt" demen yeterli. |
+| Seç (S) | CAD tarzı seçim: filtre **Yüzey / Kenar / Nokta / Parça** (S'ye tekrar basınca değişir). Üzerine gelince mavi vurgu, tıklayınca seçim; **Shift** ile ekle. Yüzeyde alan, düzlem normali ya da silindirin Ø/ekseni; kenarda boy, yön ya da dairenin Ø'ı. Her seçim de numaralı işaret (✎n) olur. |
 | Not (N) | noktaya tıkla, yaz (Ctrl+Enter). Not; nokta, normal, parça, altındaki delik/yüzey, kamera ve git sürümüyle saklanır |
 | Montaj | parça listesi (renk, gizle, "yalnız", tıklayınca vurgula), Renkler (parça başına renk), Patlat kaydırıcısı |
 | Görüntü modu (D) | Gölgeli + kenar, Gölgeli, Render (yumuşak gölge + ortam perdelemesi), Tel kafes, X-ray |

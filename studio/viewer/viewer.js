@@ -26,6 +26,7 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 const len = (a) => Math.hypot(...a);
 const norm = (a) => mul(a, 1 / (len(a) || 1));
 const r3 = (a) => a.map((x) => +x.toFixed(3));
+const axisWord = (d) => { const i = [0, 1, 2].reduce((b, k) => (Math.abs(d[k]) > Math.abs(d[b]) ? k : b), 0); return Math.abs(d[i]) > 0.999 ? `${d[i] > 0 ? '+' : '-'}${'xyz'[i]}` : 'eğik'; };
 const uid = () => Math.random().toString(36).slice(2, 9);
 function circumcircle(a, b, c) {
   const ab = sub(b, a), ac = sub(c, a), n = cross(ab, ac), n2 = dot(n, n);
@@ -70,7 +71,7 @@ class Viewport {
     this.sun = new THREE.DirectionalLight(0xffffff, 1.4); this.sun.position.set(2, 4, 3); sc.add(this.sun, this.sun.target);
     this.ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.22 }));
     this.ground.rotation.x = -Math.PI / 2; this.ground.receiveShadow = true; this.ground.visible = false; sc.add(this.ground);
-    this.world = new THREE.Group(); this.overlay = new THREE.Group(); sc.add(this.world, this.overlay);
+    this.world = new THREE.Group(); this.overlay = new THREE.Group(); this.hoverGroup = new THREE.Group(); sc.add(this.world, this.overlay, this.hoverGroup);
     this.persp = new THREE.PerspectiveCamera(35, 1, 0.0005, 100);
     this.ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, -100, 100);
     this.camera = this.persp;
@@ -95,7 +96,9 @@ class Viewport {
     this.canvas.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; app.setActive(this); app.touch(); });
     this.canvas.addEventListener('pointerup', (e) => {
       if (!down || e.button !== 0 || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
-      down = null; this.onClick(e);
+      down = null;
+      if (app.mode === 'select') return this.selClick(e);
+      this.onClick(e);
     });
     // laser pointer: drag in "İşaretle" mode, or hold L and move; plus a throttled hover stream
     this.strokes = []; this.stroke = null; this._hoverT = 0;
@@ -104,6 +107,7 @@ class Viewport {
       app.hoverVp = this;
       if (!this.stroke && app.laserKey) this.startStroke(e, 'lazer');
       if (this.stroke) return this.addStrokePoint(e);
+      if (app.mode === 'select') { const now = performance.now(); if (now - (this._selT || 0) > 60) { this._selT = now; this.selHover(e); } return; }
       const now = performance.now();
       if (now - this._hoverT > 150) { this._hoverT = now; this.hover(e); }
     });
@@ -446,9 +450,225 @@ class Viewport {
     app.lastHit = hit;
     if (app.mode === 'note') return app.openNote(this, hit);
     if (app.mode === 'measure') return this.measureClick(hit);
+    if (app.mode === 'select') return;
     $('#sel').innerHTML = this.describe(hit);
     this.pending = [hit]; this.drawOverlay();
     api('/api/pick', { design: this.design, viewport: this.idx, pick: hit });
+  }
+
+  // ---------------------------------------------------------------- CAD-style selection (part / face / edge / vertex)
+  topo(o) {
+    if (o.userData.topo) return o.userData.topo;
+    const pos = o.geometry.attributes.position, idx = o.geometry.index;
+    const nTri = (idx ? idx.count : pos.count) / 3;
+    const tri = (t, k) => (idx ? idx.getX(3 * t + k) : 3 * t + k);
+    const vid = new Int32Array(pos.count), map = new Map();
+    for (let i = 0; i < pos.count; i++) {
+      const k = `${Math.round(pos.getX(i) * 1e6)},${Math.round(pos.getY(i) * 1e6)},${Math.round(pos.getZ(i) * 1e6)}`;
+      let v = map.get(k); if (v === undefined) { v = map.size; map.set(k, v); } vid[i] = v;
+    }
+    const fn = new Float32Array(nTri * 3), A = new THREE.Vector3(), B = new THREE.Vector3(), C = new THREE.Vector3();
+    const edges = new Map();
+    for (let t = 0; t < nTri; t++) {
+      A.fromBufferAttribute(pos, tri(t, 0)); B.fromBufferAttribute(pos, tri(t, 1)); C.fromBufferAttribute(pos, tri(t, 2));
+      const n = B.clone().sub(A).cross(C.clone().sub(A)).normalize(); fn.set([n.x, n.y, n.z], 3 * t);
+      for (let k = 0; k < 3; k++) {
+        const a = vid[tri(t, k)], b = vid[tri(t, (k + 1) % 3)], key = a < b ? a + '_' + b : b + '_' + a;
+        (edges.get(key) || edges.set(key, []).get(key)).push(t);
+      }
+    }
+    const nb = Array.from({ length: nTri }, () => []);
+    edges.forEach((ts) => { for (const a of ts) for (const b of ts) if (a !== b) nb[a].push(b); });
+    return (o.userData.topo = { nTri, tri, fn, nb });
+  }
+  growFace(o, t0) {
+    const T = this.topo(o), seen = new Set([t0]), q = [t0], cos = Math.cos(THREE.MathUtils.degToRad(20));
+    const d = (a, b) => T.fn[3 * a] * T.fn[3 * b] + T.fn[3 * a + 1] * T.fn[3 * b + 1] + T.fn[3 * a + 2] * T.fn[3 * b + 2];
+    while (q.length && seen.size < 20000) { const t = q.pop(); for (const n of T.nb[t]) if (!seen.has(n) && d(t, n) > cos) { seen.add(n); q.push(n); } }
+    return [...seen];
+  }
+  faceInfo(o, tris, hit) {
+    const T = this.topo(o), pos = o.geometry.attributes.position, M = o.matrixWorld;
+    const pts = [], V = new THREE.Vector3(); let area = 0; const nsum = [0, 0, 0];
+    for (const t of tris) {
+      const p = [0, 1, 2].map((k) => toS(V.fromBufferAttribute(pos, T.tri(t, k)).applyMatrix4(M)));
+      const ar = len(cross(sub(p[1], p[0]), sub(p[2], p[0]))) / 2; area += ar;
+      const n = norm(cross(sub(p[1], p[0]), sub(p[2], p[0]))); nsum[0] += n[0] * ar; nsum[1] += n[1] * ar; nsum[2] += n[2] * ar;
+      pts.push(...p);
+    }
+    const n = norm(nsum);
+    const planar = tris.every((t) => { const m = dirS(new THREE.Vector3(T.fn[3 * t], T.fn[3 * t + 1], T.fn[3 * t + 2])); return dot(m, n) > 0.999; });
+    const bb = [0, 1, 2].map((i) => [Math.min(...pts.map((p) => p[i])), Math.max(...pts.map((p) => p[i]))]);
+    const info = { type: 'face', part: o.userData.part, area_mm2: +area.toFixed(2), triangles: tris.length,
+      bbox: { min: bb.map((x) => +x[0].toFixed(2)), max: bb.map((x) => +x[1].toFixed(2)) } };
+    if (planar) { info.surface = 'düzlem'; info.normal = n.map((x) => +x.toFixed(4)); info.offset_mm = +dot(n, pts[0]).toFixed(3); info.facing = axisWord(n); }
+    else if (hit?.feature?.type === 'cylinder') { const f = hit.feature; info.surface = f.kind === 'bore' ? 'delik yüzeyi' : 'silindir yüzeyi'; info.diameter = f.diameter; info.axis = f.axis; info.axis_center = f.center; info.height = f.height; }
+    else {
+      // Fit a cylinder ourselves: axis is perpendicular to every normal; circle through spread points.
+      const ns = tris.map((t) => dirS(new THREE.Vector3(T.fn[3 * t], T.fn[3 * t + 1], T.fn[3 * t + 2])));
+      const n0 = ns[0], n1 = ns.reduce((b, x) => (Math.abs(dot(x, n0)) < Math.abs(dot(b, n0)) ? x : b), n0);
+      const ax = norm(cross(n0, n1));
+      if (len(cross(n0, n1)) > 0.05 && ns.every((x) => Math.abs(dot(x, ax)) < 0.05)) {
+        const c0 = pts[0], proj = (p) => sub(p, mul(ax, dot(sub(p, c0), ax)));
+        const P = pts.map(proj), q = P[Math.floor(P.length / 3)], far = P.reduce((b, x) => (len(sub(x, P[0])) > len(sub(b, P[0])) ? x : b), P[0]);
+        const c = circumcircle(P[0], q, far) || circumcircle(P[0], P[Math.floor(P.length / 2)], P[P.length - 1]);
+        if (c) {
+          const along = pts.map((p) => dot(sub(p, c.center), ax)), h = Math.max(...along) - Math.min(...along);
+          const mid = add(c.center, mul(ax, (Math.max(...along) + Math.min(...along)) / 2));
+          const inward = dot(n0, sub(c.center, pts[0])) > 0;
+          const arc = Math.min(360, area / (c.r * h || 1) * 180 / Math.PI);
+          Object.assign(info, { surface: inward ? 'delik yüzeyi' : 'silindir yüzeyi', diameter: +(2 * c.r).toFixed(3), axis: ax.map((x) => +x.toFixed(4)),
+            axis_center: r3(mid), height: +h.toFixed(3), arc_deg: +arc.toFixed(1) });
+        }
+      }
+      if (!info.diameter) info.surface = 'eğri yüzey';
+    }
+    const step = Math.max(1, Math.ceil(pts.length / 3 / 1500));
+    const draw = []; for (let i = 0; i < pts.length; i += 3 * step) draw.push(r3(pts[i]), r3(pts[i + 1]), r3(pts[i + 2]));
+    return { info, draw: { tris: draw }, anchor: hit.point };
+  }
+  edgeChain(o, segIdx) {
+    const eg = o.userData.edges.geometry.attributes.position, M = o.matrixWorld, V = new THREE.Vector3();
+    const P = (i) => toS(V.fromBufferAttribute(eg, i).applyMatrix4(M));
+    const key = (p) => p.map((x) => Math.round(x * 1000)).join(',');
+    const ends = new Map(), segs = [];
+    for (let i = 0; i < eg.count; i += 2) {
+      const a = P(i), b = P(i + 1), s = segs.length; segs.push([a, b]);
+      for (const p of [a, b]) (ends.get(key(p)) || ends.set(key(p), []).get(key(p))).push(s);
+    }
+    const used = new Set([segIdx]);
+    const walk = (p, dirPrev) => {
+      const out = [];
+      for (let guard = 0; guard < 5000; guard++) {
+        const cand = (ends.get(key(p)) || []).filter((s) => !used.has(s));
+        if (cand.length !== 1) break;
+        const s = cand[0], [a, b] = segs[s], q = key(a) === key(p) ? b : a, d = norm(sub(q, p));
+        if (dot(d, dirPrev) < Math.cos(THREE.MathUtils.degToRad(40))) break;
+        used.add(s); out.push(q); dirPrev = d; p = q;
+      }
+      return out;
+    };
+    const [a, b] = segs[segIdx];
+    const fwd = walk(b, norm(sub(b, a))), back = walk(a, norm(sub(a, b)));
+    const pts = [...back.reverse(), a, b, ...fwd];
+    let L = 0; for (let i = 1; i < pts.length; i++) L += len(sub(pts[i], pts[i - 1]));
+    const closed = pts.length > 3 && len(sub(pts[0], pts[pts.length - 1])) < 1e-3;
+    const dir = norm(sub(pts[pts.length - 1], pts[0]));
+    const straight = !closed && pts.every((p, i) => i === 0 || len(cross(sub(p, pts[0]), dir)) < 0.01);
+    const info = { type: 'edge', part: o.userData.part, length_mm: +L.toFixed(3), points: pts.length, closed, straight };
+    if (straight) { info.from = r3(pts[0]); info.to = r3(pts[pts.length - 1]); info.direction = dir.map((x) => +x.toFixed(4)); info.along = axisWord(dir); }
+    if (closed || pts.length > 6) {
+      const c = circumcircle(pts[0], pts[Math.floor(pts.length / 3)], pts[Math.floor(2 * pts.length / 3)]);
+      if (c && pts.every((p) => Math.abs(len(sub(p, c.center)) - c.r) < Math.max(0.05, c.r * 0.02))) {
+        info.circle = { center: r3(c.center), diameter: +(2 * c.r).toFixed(3), axis: c.axis.map((x) => +x.toFixed(4)) };
+        if (!closed) info.arc_deg = +(L / c.r * 180 / Math.PI).toFixed(1);
+      }
+    }
+    const step = Math.max(1, Math.ceil(pts.length / 300));
+    return { info, draw: { line: pts.filter((_, i) => i % step === 0 || i === pts.length - 1).map(r3) }, anchor: pts[Math.floor(pts.length / 2)] };
+  }
+  selectAt(ev) {
+    if (!this.model) return null;
+    const filter = app.selFilter;
+    const r = this.canvas.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
+    const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(mx / r.width * 2 - 1, -my / r.height * 2 + 1), this.camera);
+    const meshes = this.meshes().filter((o) => o.visible && !this.hidden.has(o.userData.part));
+    const on = this.section.axis !== 'none';
+    const h = ray.intersectObjects(meshes, false).find((x) => !on || this.clip.distanceToPoint(x.point) >= 0);
+    const scr = (pS) => { const p = fromS(pS).project(this.camera); return [(p.x + 1) / 2 * r.width, (1 - p.y) / 2 * r.height]; };
+    if (filter === 'edge') {
+      // nearest visible feature edge on screen (within 10 px); edges hidden behind a surface are skipped
+      const cands = [];
+      for (const o of meshes) {
+        const eg = o.userData.edges.geometry.attributes.position, A = new THREE.Vector3(), B = new THREE.Vector3();
+        for (let i = 0; i < eg.count; i += 2) {
+          A.fromBufferAttribute(eg, i).applyMatrix4(o.matrixWorld); B.fromBufferAttribute(eg, i + 1).applyMatrix4(o.matrixWorld);
+          if (on && (this.clip.distanceToPoint(A) < 0 && this.clip.distanceToPoint(B) < 0)) continue;
+          const a = scr(toS(A)), b = scr(toS(B)), dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1;
+          const t = Math.max(0, Math.min(1, ((mx - a[0]) * dx + (my - a[1]) * dy) / L2)), d = Math.hypot(a[0] + t * dx - mx, a[1] + t * dy - my);
+          if (d < 10) cands.push({ d, o, seg: i, p: A.clone().lerp(B, t) });
+        }
+      }
+      cands.sort((x, y) => x.d - y.d);
+      const camPos = this.camera === this.ortho ? null : this.camera.position;
+      let best = null;
+      for (const c of cands.slice(0, 12)) {
+        const from = camPos ? camPos.clone() : c.p.clone().add(this.camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(-this.size * 10));
+        const dir = c.p.clone().sub(from), dist = dir.length(); dir.normalize();
+        const rc = new THREE.Raycaster(from, dir, 0, dist - this.size * 0.004);
+        const blocked = rc.intersectObjects(meshes, false).some((x) => !on || this.clip.distanceToPoint(x.point) >= 0);
+        if (!blocked) { best = c; break; }
+      }
+      if (!best) return null;
+      const e = this.edgeChain(best.o, best.seg / 2); e.key = `e:${best.o.uuid}:${e.info.length_mm}:${e.anchor}`; return e;
+    }
+    if (!h) return null;
+    const hit = this.pick({ clientX: ev.clientX, clientY: ev.clientY, altKey: filter !== 'vertex' });
+    if (filter === 'vertex') {
+      const pos = h.object.geometry.attributes.position; let best = null, bd = 1e9;
+      for (const i of [h.face.a, h.face.b, h.face.c]) {
+        const v = toS(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld)), s = scr(v), d = Math.hypot(s[0] - mx, s[1] - my);
+        if (d < bd) { bd = d; best = v; }
+      }
+      return { key: 'v:' + best.map((x) => x.toFixed(3)), info: { type: 'vertex', part: h.object.userData.part, point: r3(best) }, draw: { point: r3(best) }, anchor: best };
+    }
+    if (filter === 'part') {
+      const part = h.object.userData.part, bb = new THREE.Box3();
+      this.meshes().filter((o) => o.userData.part === part).forEach((o) => bb.expandByObject(o));
+      const mn = toS(bb.min), mx2 = toS(bb.max), lo = mn.map((x, i) => Math.min(x, mx2[i])), hi = mn.map((x, i) => Math.max(x, mx2[i]));
+      return { key: 'p:' + part, info: { type: 'part', part, bbox: { min: lo.map((x) => +x.toFixed(2)), max: hi.map((x) => +x.toFixed(2)) }, size: hi.map((x, i) => +(x - lo[i]).toFixed(2)) }, draw: { part }, anchor: hit.point };
+    }
+    const tris = this.growFace(h.object, h.faceIndex), f = this.faceInfo(h.object, tris, hit);
+    f.key = `f:${h.object.uuid}:${Math.min(...tris)}`; return f;
+  }
+  selDescribe(it) {
+    const i = it.info || it;
+    if (i.type === 'part') return `parça <b>${esc(i.part)}</b> · ${i.size.map(f1).join(' × ')} mm`;
+    if (i.type === 'vertex') return `nokta ${fmtS(i.point)} · ${esc(i.part)}`;
+    if (i.type === 'edge') return `kenar · ${f2(i.length_mm)} mm${i.circle ? ` · Ø${f2(i.circle.diameter)}${i.arc_deg ? ` yay ${f1(i.arc_deg)}°` : ''}` : ''}${i.straight ? ` · ${i.along}` : ''} · ${esc(i.part)}`;
+    return `yüzey · ${esc(i.surface)}${i.diameter ? ` Ø${f2(i.diameter)}` : ''}${i.facing ? ` · ${i.facing}` : ''} · ${f1(i.area_mm2)} mm² · ${esc(i.part)}`;
+  }
+  drawSel(group, it, color, opacity) {
+    const d = it.draw, s = this.size;
+    const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: true, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, side: THREE.DoubleSide });
+    if (d.tris) { const g = new THREE.BufferGeometry().setFromPoints(d.tris.map(fromS)); group.add(new THREE.Mesh(g, mat)); }
+    if (d.part) this.meshes().filter((o) => o.userData.part === d.part).forEach((o) => { const m = new THREE.Mesh(o.geometry, mat); m.matrixAutoUpdate = false; m.matrix.copy(o.matrixWorld); group.add(m); });
+    if (d.line && d.line.length > 1) {
+      const tube = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(d.line.map(fromS), false, 'catmullrom', 0), Math.min(600, d.line.length * 3), s * 0.003, 6, false),
+        new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: Math.min(1, opacity + 0.35) }));
+      tube.renderOrder = 12; group.add(tube);
+    }
+    if (d.point) { const b = new THREE.Mesh(new THREE.SphereGeometry(s * 0.008, 14, 10), new THREE.MeshBasicMaterial({ color, depthTest: false })); b.renderOrder = 12; b.position.copy(fromS(d.point)); group.add(b); }
+  }
+  selHover(e) {
+    const it = this.selectAt(e);
+    const key = it?.key || '';
+    if (key === this._hoverSelKey) return;
+    this._hoverSelKey = key;
+    this.hoverGroup.clear();
+    if (it) { this.drawSel(this.hoverGroup, it, 0x2f8cff, 0.35); this.hint.textContent = this.selDescribe(it).replace(/<[^>]+>/g, '') + '  ·  tıkla: seç, Shift: ekle'; }
+  }
+  async selClick(e) {
+    const it = this.selectAt(e);
+    if (!it) return;
+    let mark = e.shiftKey ? this.strokes.find((g) => g.id === this._lastSelId) : null;
+    const item = { ...it.info, _draw: it.draw, _anchor: r3(it.anchor) };
+    if (mark) { if (mark.items.some((x) => JSON.stringify(x._anchor) === JSON.stringify(item._anchor))) return; mark.items.push(item); }
+    else mark = { id: uid(), kind: 'seçim', items: [item] };
+    this._lastSelId = mark.id;
+    const items = mark.items, parts = {}, feats = {};
+    items.forEach((x) => { parts[x.part] = (parts[x.part] || 0) + 1; });
+    items.forEach((x) => { const k = x.diameter ? `Ø${f2(x.diameter)}` : x.circle ? `kenar Ø${f2(x.circle.diameter)}` : null; if (k) feats[k] = (feats[k] || 0) + 1; });
+    const g = { id: mark.id, kind: 'seçim', design: this.design, rev: this.rev || null, viewport: this.idx,
+      shape: items.length === 1 ? this.selDescribe(items[0]).replace(/<[^>]+>/g, '') : `${items.length} öğe: ${Object.entries(items.reduce((m, x) => ((m[x.type] = (m[x.type] || 0) + 1), m), {})).map(([t, c]) => `${c} ${{ face: 'yüzey', edge: 'kenar', vertex: 'nokta', part: 'parça' }[t]}`).join(', ')}`,
+      selection: items.map(({ _draw, _anchor, ...x }) => x), parts, features_touched: feats,
+      points: items.map((x) => x._anchor), draw: items.map((x) => ({ d: x._draw, a: x._anchor })), items, camera: this.camState() };
+    const local = this.strokes.find((x) => x.id === g.id);
+    if (local) Object.assign(local, g, { world: g.points }); else this.strokes.push({ ...g, n: '…', world: g.points });
+    this.drawOverlay();
+    const { n } = await api('/api/gesture', g);
+    await this.loadGestures();
+    $('#sel').innerHTML = `<b>✎${n}</b> ${items.map((x) => this.selDescribe(x)).join('<br>')}`;
   }
 
   // ---------------------------------------------------------------- laser pointer
@@ -609,7 +829,10 @@ class Viewport {
         tube.renderOrder = 12; ov.add(tube);
       } else if (ptsS.length) ball(ptsS[0], color, 0.8);
     };
-    this.strokes.forEach((g) => { ink(g.world, 0xff2d55); if (g.world.length) lbl(g.world[0], '✎' + g.n, 'ink'); });
+    this.strokes.forEach((g) => {
+      if (g.kind === 'seçim') { (g.draw || []).forEach((x) => this.drawSel(ov, { draw: x.d }, 0xff2d55, 0.45)); if (g.points?.length) lbl(g.points[0], '✎' + g.n, 'ink'); return; }
+      ink(g.world, 0xff2d55); if (g.world.length) lbl(g.world[0], '✎' + g.n, 'ink');
+    });
     if (this.stroke) ink(this.stroke.hits.filter(Boolean).map((h) => h.point), 0xff2d55);
     this.pending.forEach((h) => ball(h.point, COLORS.user, 0.8));
   }
@@ -681,7 +904,7 @@ function disposeTree(o) { o.traverse((c) => { c.geometry?.dispose(); (Array.isAr
 
 // =====================================================================================
 const app = {
-  viewports: [], active: null, layout: 1, sync: false, mode: 'look', mtool: 'dist', showResolved: false, designs: [], lastHit: null,
+  viewports: [], active: null, layout: 1, sync: false, mode: 'look', mtool: 'dist', selFilter: 'face', showResolved: false, designs: [], lastHit: null,
   grid: Object.assign($('#grid'), { className: 'l1' }),
 
   addViewport() { const v = new Viewport(this.viewports.length); this.viewports.push(v); this.grid.appendChild(v.el); v.resize(); return v; },
@@ -797,8 +1020,8 @@ const app = {
     document.querySelectorAll('#modes button[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
     const hint = { look: 'Sol tık: seç · sürükle: döndür · sağ tık: kaydır · tekerlek: yakınlaş · mm, Z yukarı',
       measure: { dist: 'Mesafe: iki nokta · köşe/kenara yapışır, Alt ile serbest', diam: 'Çap: deliğe/silindire tıkla · ya da kenarda 3 nokta', angle: 'Açı: iki yüzeye tıkla' }[this.mtool],
-      note: 'Not: modelde bir noktaya tıkla', point: 'İşaretle: modelin üstüne çiz, bir bölgeyi çevrele · her yerde L basılıyken fare lazer olur' }[m];
-    this.viewports.forEach((v) => (v.controls.enabled = m !== 'point'));
+      select: 'Seç: üzerine gel, tıkla · Shift ile ekle · filtre: parça / yüzey / kenar / nokta', note: 'Not: modelde bir noktaya tıkla', point: 'İşaretle: modelin üstüne çiz, bir bölgeyi çevrele · her yerde L basılıyken fare lazer olur' }[m];
+    this.viewports.forEach((v) => { v.controls.enabled = m !== 'point'; v.hoverGroup.clear(); v._hoverSelKey = null; });
     this.viewports.forEach((v) => (v.hint.textContent = hint));
   },
 
@@ -873,6 +1096,7 @@ function dragPanel(card) {
 document.querySelectorAll('#layouts button[data-layout]').forEach((b) => (b.onclick = () => app.setLayout(+b.dataset.layout)));
 $('#sync').onclick = () => { app.sync = !app.sync; $('#sync').classList.toggle('on', app.sync); if (app.sync) app.syncFrom(app.active); app.pushState(); };
 document.querySelectorAll('#modes button[data-mode]').forEach((b) => (b.onclick = () => app.setMode(b.dataset.mode)));
+$('#sfilter').onchange = (e) => { app.selFilter = e.target.value; app.setMode('select'); };
 $('#mtool').onchange = (e) => { app.mtool = e.target.value; app.setMode('measure'); };
 document.querySelectorAll('#views button[data-view]').forEach((b) => (b.onclick = () => app.active.setView({ view: b.dataset.view, fit: true })));
 $('#fit').onclick = () => app.active.setView({ fit: true });
@@ -914,6 +1138,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'l') { if (!e.repeat) { app.laserKey = true; app.viewports.forEach((x) => (x.controls.enabled = false)); } return; }
   if (k === 'escape') app.setMode('look'); else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
   else if (k === 'i') app.setMode('point');
+  else if (k === 's') { if (app.mode === 'select') { const fs = ['face', 'edge', 'vertex', 'part']; app.selFilter = fs[(fs.indexOf(app.selFilter) + 1) % fs.length]; $('#sfilter').value = app.selFilter; app.viewports.forEach((x) => { x.hoverGroup.clear(); x._hoverSelKey = null; }); } else app.setMode('select'); }
   else if (k === 'f') v.setView({ fit: true }); else if (k === 'o') $('#ortho').click();
   else if (k === 'd') { const ms = ['shaded', 'plain', 'render', 'wire', 'xray']; v.setDisplay({ mode: ms[(ms.indexOf(v.display.mode) + 1) % ms.length] }); }
   else if ('1234'.includes(k)) v.setView({ view: ['iso', 'front', 'right', 'top'][+k - 1], fit: true });
