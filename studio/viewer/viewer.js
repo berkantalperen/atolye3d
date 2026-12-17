@@ -21,6 +21,7 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDraw
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.localClippingEnabled = true;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.8;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xeef0f2);
 const pmrem = new THREE.PMREMGenerator(renderer);

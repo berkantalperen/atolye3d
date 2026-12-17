@@ -1,7 +1,7 @@
 [
   {
     "id": "0192f2c1",
-    "status": "open",
+    "status": "resolved",
     "text": "Kaburgalar ince kalmış, 8 mm yap. Taban delikleri de M8 (9 mm) olsun.",
     "point": [
       26.43,
@@ -33,6 +33,8 @@
       "ortho": false
     },
     "rev": "119d352",
-    "created": "2026-12-17 14:58:03"
+    "created": "2026-12-17 14:58:03",
+    "reply": "Kaburgalar 8 mm, delikler 9 mm; deliklere yer açmak için taban 86 mm oldu (commit 2).",
+    "resolved_at": "2026-12-17 14:58:43"
   }
 ]
