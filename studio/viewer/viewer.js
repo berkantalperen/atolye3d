@@ -199,10 +199,10 @@ class Viewport {
     this.canvas.addEventListener('pointerup', () => { if (this.stroke && this.stroke.kind === 'çizim') this.endStroke(); });
     this.canvas.addEventListener('pointerleave', () => { if (this.stroke?.kind === 'lazer') this.endStroke(); api('/api/pointer', { design: this.design, viewport: this.idx, point: null }); });
     this.anim = null; this.makeAnimBar();
-    new ResizeObserver(() => this.resize()).observe(this.el);
+    (this._ro = new ResizeObserver(() => this.resize())).observe(this.el);
   }
 
-  dispose() { this.renderer.dispose(); this.el.remove(); }
+  dispose() { this.disposed = true; if (this.anim) this.stopAnim(false); this._ro?.disconnect(); if (this.model) disposeTree(this.model); this.pmrem.dispose(); this.renderer.dispose(); this.renderer.forceContextLoss(); this.el.remove(); }
 
   resize() {
     const w = this.el.clientWidth, h = this.el.clientHeight;
@@ -273,6 +273,13 @@ class Viewport {
     if (!keepCamera) this.setView({ view: 'iso', fit: true });
     this.drawOverlay();
     if (app.active === this) app.refreshSide();
+  }
+  // a model built aside (parameter sliders): shown in place of the working copy until the next open/build
+  async loadVariant(url) {
+    const gltf = await loader.loadAsync(url);
+    if (this.disposed) return;
+    if (this.anim) this.stopAnim(false);
+    this.setModel(gltf.scene, { keepCamera: true });
   }
   meshes() { const r = []; this.model?.traverse((o) => { if (o.isMesh && !o.userData.isCap) r.push(o); }); return r; }
 
@@ -839,7 +846,7 @@ class Viewport {
     const { n } = await api('/api/gesture', g);
     this.setSelection([]);
     await this.loadGestures();
-    $('#sel').innerHTML = `<b>✎${n}</b> işaret olarak kaydedildi; Claude okuyabilir.`;
+    $('#sel').innerHTML = `<b>✎${n}</b> işaret olarak kaydedildi; ajan okuyabilir.`;
   }
 
   // ---------------------------------------------------------------- laser pointer
@@ -1191,6 +1198,7 @@ const app = {
   viewports: [], active: null, layout: 1, sync: false, mode: 'look', mtool: 'dist', selFilter: 'auto', showResolved: false, designs: [], lastHit: null,
   grid: Object.assign($('#grid'), { className: 'l1' }),
 
+  allViewports() { return this.viewports; },
   addViewport() { const v = new Viewport(this.viewports.length); this.viewports.push(v); this.grid.appendChild(v.el); v.resize(); return v; },
   async setLayout(n, configs) {
     n = Math.max(1, Math.min(4, n));
@@ -1226,7 +1234,8 @@ const app = {
 
   // ---- toolbar & side panel
   fillDesigns(v) {
-    const opts = this.designs.map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.open_notes ? ` (${d.open_notes} not)` : ''}</option>`).join('');
+    const byP = {}; this.designs.forEach((d) => (byP[d.project_name] ||= []).push(d));
+    const opts = Object.entries(byP).map(([p, ds]) => `<optgroup label="${esc(p)}">` + ds.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}${d.open_notes ? ` (${d.open_notes} not)` : ''}</option>`).join('') + '</optgroup>').join('');
     (v ? [v] : this.viewports).forEach((x) => {
       x.selDesign.innerHTML = (x.gallery ? `<option value="">🗂 ${esc(x.gallery.prompt)}</option>` : '') + opts;
       x.selDesign.value = x.gallery ? '' : x.design || '';
@@ -1260,7 +1269,7 @@ const app = {
     // strokes
     const il = $('#inks'); il.innerHTML = '';
     v.strokes.forEach((g) => {
-      const li = el('li', '', `<button class="del" title="Sil">✕</button><b>✎${g.n}</b> ${esc(g.shape)}<div class="meta">${esc(Object.keys(g.parts).join(', ') || 'model dışı')}${g.read ? ' · Claude gördü' : ''}</div>`);
+      const li = el('li', '', `<button class="del" title="Sil">✕</button><b>✎${g.n}</b> ${esc(g.shape)}<div class="meta">${esc(Object.keys(g.parts).join(', ') || 'model dışı')}${g.read ? ' · ajan gördü' : ''}</div>`);
       li.querySelector('.del').onclick = () => api('/api/gestures/clear', { design: v.design, ids: [g.id] });
       li.onclick = (e) => { if (!e.target.classList.contains('del')) v.setView({ eye: g.camera.eye, target: g.camera.target, up: g.camera.up }); };
       il.appendChild(li);
@@ -1318,7 +1327,7 @@ const app = {
     if (!sel.length) { box.innerHTML = '<span class="muted">Seç (S) ya da Ölç (M) ile bir öğeye tıkla.</span>'; return; }
     box.innerHTML = `<ol class="list">${sel.map((x) => `<li>${v.selDescribe(x)}</li>`).join('')}</ol>` +
       (R ? `<div class="result"><b>${esc(R.title)}</b>${R.lines.map((l) => `<div class="meta">${esc(l)}</div>`).join('')}</div>` : '') +
-      `<div class="selbtns"><button id="sbMeasure" title="Ölçüyü modele ve Ölçüler listesine ekle">📏 Ölçüyü kaydet</button><button id="sbMark" title="Claude'a numaralı işaret olarak gönder">✎ İşaret yap</button>` +
+      `<div class="selbtns"><button id="sbMeasure" title="Ölçüyü modele ve Ölçüler listesine ekle">📏 Ölçüyü kaydet</button><button id="sbMark" title="Ajana numaralı işaret olarak gönder">✎ İşaret yap</button>` +
       `<button id="sbHide" title="Seçili parçaları gizle (H) · Shift+H hepsini göster">🙈 Gizle</button><button id="sbOnly" title="Yalnız seçili parçaları göster">Yalnız bunlar</button><button id="sbClear">Temizle</button></div>`;
     $('#sbHide').onclick = () => v.hideSelected();
     $('#sbOnly').onclick = () => v.setParts({ visible: [...new Set(sel.map((x) => x.info.part))] });
@@ -1352,7 +1361,7 @@ const app = {
       (P.text ? `<div class="galtext" title="${esc(P.text)}">${esc(P.text.length > 110 ? P.text.slice(0, 108) + '…' : P.text)}</div>` : '');
     $('#galPrev').onclick = () => this.openGallery(id, g.prompts[(idx - 1 + g.prompts.length) % g.prompts.length].id);
     $('#galNext').onclick = () => this.openGallery(id, g.prompts[(idx + 1) % g.prompts.length].id);
-    $('#galClose').onclick = async () => { bar.hidden = true; await this.setLayout(1); await this.viewports[0].open(this.designs[0]?.name); };
+    $('#galClose').onclick = async () => { bar.hidden = true; await this.setLayout(1); await this.viewports[0].open(this.designs[0]?.id); };
     return { gallery: id, prompt, tools, models: P.items.length };
   },
   setMode(m) {
@@ -1378,7 +1387,7 @@ const app = {
     let card = document.getElementById('panel-' + id);
     if (!card) { card = el('div', 'panel'); card.id = 'panel-' + id; $('#panels').appendChild(card); }
     card.style.width = (p.width || 360) + 'px';
-    card.innerHTML = `<div class="ph"><span>${esc(p.title || 'Claude')}</span><button class="x" title="Kapat">✕</button></div><div class="pb"></div>`;
+    card.innerHTML = `<div class="ph"><span>${esc(p.title || 'Ajan')}</span><button class="x" title="Kapat">✕</button></div><div class="pb"></div>`;
     $('.pb', card).innerHTML = p.html ?? md(p.markdown ?? p.text ?? '');
     if (p.buttons?.length) {
       const f = el('div', 'pf');
@@ -1400,10 +1409,11 @@ const app = {
   pushState() {
     clearTimeout(this._st);
     this._st = setTimeout(() => {
-      const v = this.active; if (!v) return;
+      const v = this.active;
+      if (!v) { if (this.extraState) api('/api/state', { tab: TAB, viewports: [], ...this.extraState() }); return; }
       api('/api/state', { tab: TAB, layout: this.layout, active: v.idx, sync: this.sync, mode: this.mode, design: v.design, rev: v.rev || null,
         camera: v.camState(), section: v.section, viewports: this.viewports.map((x) => x.summary()),
-        panels: [...document.querySelectorAll('.panel')].map((p) => p.id.slice(6)) });
+        panels: [...document.querySelectorAll('.panel')].map((p) => p.id.slice(6)), ...(this.extraState ? this.extraState() : {}) });
     }, 250);
   },
 };
@@ -1511,6 +1521,7 @@ window.addEventListener('keydown', (e) => {
   if (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && t.type !== 'range' && t.type !== 'checkbox') || dlg.open || e.ctrlKey || e.metaKey || e.altKey) return;
   if (t.tagName === 'SELECT' || t.tagName === 'INPUT') t.blur();
   const k = keyOf(e), v = app.active;
+  if (!v) return;
   if (k === 'l') { if (!e.repeat) { app.laserKey = true; app.viewports.forEach((x) => (x.controls.enabled = false)); } return; }
   if (k === 'escape') { if (v.selection?.length) { v.setSelection([]); return; } app.setMode('look'); }
   else if (k === 'enter' && v.selection?.length) v.markSelection();
@@ -1535,8 +1546,9 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) app.
 // ---------- screenshots
 function screenshotAll({ width, height, labels = true, viewport, ...pose }) {
   const vs = viewport != null ? [app.vp({ viewport })] : app.viewports;
-  const box = viewport != null ? vs[0].el : app.grid;
-  const W = width || box.clientWidth, H = height || box.clientHeight;
+  if (!vs.length || !vs[0]) throw new Error('Ekranda 3D görünüm yok (sahnede view bloğu yok).');
+  const box = viewport != null || vs.length === 1 ? vs[0].el : app.grid;
+  const W = width || box.clientWidth || 1200, H = height || box.clientHeight || 800;
   if (vs.length === 1) {
     const c = vs[0].snapshot(W, H, labels, pose);
     return { png: c.toDataURL('image/png'), width: W, height: H, viewports: [vs[0].summary()] };
@@ -1589,7 +1601,8 @@ function toast(text) {
   t.textContent = '🤖 ' + text; t.classList.add('on'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('on'), 1600);
 }
 async function refreshDesigns() {
-  const r = await api('/api/designs'); app.designs = r.designs || []; app.fillDesigns(); return r;
+  const r = await api('/api/designs'); app.designs = r.designs || []; app.projects = r.projects || []; app.freecad = !!r.freecad;
+  app.allViewports().forEach((v) => app.fillDesigns(v)); app.onLibrary?.(); return r;
 }
 function connect() {
   const es = new EventSource('/events?tab=' + TAB);
@@ -1598,29 +1611,30 @@ function connect() {
     if (m.type === 'hello') { if (window.__viewerVer && window.__viewerVer !== m.viewer) location.reload(); window.__viewerVer = m.viewer; return; }
     if (m.type === 'build') {
       await refreshDesigns();
-      for (const v of app.viewports) if (v.design === m.design) {
+      app.onServer?.(m);
+      for (const v of app.allViewports()) if (v.design === m.design) {
         await v.refreshStatus();
         if (m.ok && !v.rev) { await v.loadFeatures(); await v.load({ keepCamera: true }); }
         if (m.ok && v.compareRev === 'live') v.setCompare('live');
         if (v === app.active) app.refreshSide();
       }
     } else if (m.type === 'gestures') {
-      app.viewports.filter((v) => v.design === m.design).forEach((v) => v.loadGestures());
+      app.allViewports().filter((v) => v.design === m.design).forEach((v) => v.loadGestures());
     } else if (m.type === 'notes') {
-      app.viewports.filter((v) => v.design === m.design).forEach((v) => v.loadNotes());
+      app.allViewports().filter((v) => v.design === m.design).forEach((v) => v.loadNotes());
       refreshDesigns();
-    } else if (m.type === 'cmd') {
+    } else if (m.type !== 'cmd') { app.onServer?.(m); } else {
       let res;
       const shown = { set_view: 'kamerayı çeviriyor', open_design: 'tasarım açıyor', layout: 'düzeni değiştiriyor', section: 'kesit alıyor', display: 'görünümü değiştiriyor',
         anim: 'hareket oynatıyor', parts: 'parçaları gizliyor/gösteriyor', compare: 'sürüm karşılaştırıyor', eval: 'arayüzde kod çalıştırıyor', screenshot: 'ekran görüntüsü alıyor' }[m.action];
-      if (shown) toast(`Claude ${shown}`);
+      if (shown) toast(`Ajan ${shown}`);
       try { const fn = COMMANDS[m.action]; if (!fn) throw new Error('bilinmeyen komut ' + m.action); res = { ok: true, result: await fn(m.params || {}) }; }
       catch (e) { res = { ok: false, error: String(e.message || e) }; }
       api('/api/cmd-result', { id: m.id, ...res });
     }
   };
-  es.onopen = () => app.viewports.forEach((v) => v.design && v.refreshStatus());
-  es.onerror = () => app.viewports.forEach((v) => { v.pill.className = 'pill bad'; v.pill.textContent = 'sunucu yok'; });
+  es.onopen = () => app.allViewports().forEach((v) => v.design && v.refreshStatus());
+  es.onerror = () => app.allViewports().forEach((v) => { v.pill.className = 'pill bad'; v.pill.textContent = 'sunucu yok'; });
 }
 
 // ---------- go
@@ -1629,11 +1643,13 @@ function connect() {
   const v = app.addViewport(); app.setActive(v); app.setMode('look');
   connect();
   const r = await refreshDesigns();
-  const names = (r.designs || []).map((d) => d.name);
-  let want = new URLSearchParams(location.search).get('design') || r.current;
-  if (!names.includes(want)) want = names[0];   // a stale ?design= or server choice must not leave the page stuck
-  const qs = new URLSearchParams(location.search);
+  const ds = r.designs || [], qs = new URLSearchParams(location.search);
+  let want = qs.get('design') || r.current;
+  want = (ds.find((d) => d.id === want) || ds.find((d) => d.name === want) || ds[0])?.id;   // a stale ?design= must not leave the page stuck
   if (qs.get('gallery')) { try { await app.openGallery(qs.get('gallery'), qs.get('prompt')); } catch (e) { v.showError(String(e.message || e)); } }
-  else if (want) await v.open(want); else v.showError('designs/ klasöründe .sculta dosyası yok.');
+  else if (want) await v.open(want); else v.showError('Henüz tasarım yok. Sol üstteki ＋ ile bir proje aç, ya da ajana "yeni bir proje başlat" de.');
   app.touch();
+  app.ready = true; app.onReady?.();
 })();
+
+export { app, Viewport, api, el, esc, $, md, THREE, loader, toS, fromS, f1, f2, fmtS, uid, len, sub, refreshDesigns, screenshotAll, COMMANDS, toast, TAB };

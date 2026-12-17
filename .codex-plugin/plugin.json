@@ -1,0 +1,6 @@
+{
+  "name": "atolye3d",
+  "version": "0.2.0",
+  "description": "Atölye3D: agentic 3D design workshop. Sculta scripts, a live viewer with a stage the agent composes and a bench the user explores, STEP export and FreeCAD.",
+  "skills": "./skills/"
+}

@@ -1,11 +1,11 @@
-"""Atölye3D: live viewer server + MCP endpoint.
+"""Atölye3D: live viewer server + tool endpoint.
 
 One process does everything:
-  * watches designs/*.sculta and rebuilds each into build/<name>.glb with Sculta
-  * serves the three.js viewer (http://127.0.0.1:8770/)
-  * pushes reloads and commands to open viewer tabs over Server-Sent Events
-  * stores the user's notes in designs/<name>.notes.json
-  * answers MCP (JSON-RPC over HTTP POST) at /mcp; mcp_stdio.py bridges stdio clients to it
+  * watches the designs of every project (workspace.py) and rebuilds each into build/<project>/<name>.glb
+  * serves the three.js viewer (http://127.0.0.1:8770/): Keşfet (the user's bench) and Sahne (the agent's stage)
+  * pushes reloads, scenes and commands to open viewer tabs over Server-Sent Events
+  * stores the user's notes next to each design, scenes and the inbox in <project>/.atolye/
+  * runs the agent tools: POST /api/tool (used by atolye.py) and MCP JSON-RPC at /mcp (mcp_stdio.py)
 
 Standard library only. Coordinates exchanged with the agent and the user are in the
 Sculta frame (Z up) in millimetres.
@@ -29,15 +29,16 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import workspace as ws  # noqa: E402
+
+ROOT = ws.ROOT
 STUDIO = ROOT / "studio"
 VIEWER = STUDIO / "viewer"
-DESIGNS = ROOT / "designs"
-BUILD = ROOT / "build"
+BUILD = ws.BUILD
 SHOTS = BUILD / "shots"
-REVS = BUILD / "rev"
 
 CFG = json.loads((STUDIO / "config.json").read_text(encoding="utf-8"))
 if (STUDIO / "config.local.json").exists():  # machine-specific overrides, not in git
@@ -48,7 +49,7 @@ PORT = int(os.environ.get("STUDIO_PORT") or CFG.get("port", 8770))
 URL = f"http://{HOST}:{PORT}/"
 NOWIN = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
 
-for d in (DESIGNS, BUILD, SHOTS, REVS):
+for d in (BUILD, SHOTS):
     d.mkdir(parents=True, exist_ok=True)
 
 
@@ -61,48 +62,114 @@ def log(*a):
 class Builds:
     def __init__(self):
         self.lock = threading.Lock()
-        self.status: dict[str, dict] = {}   # name -> {ok, version, error, report, built_at, seconds}
+        self.status: dict[str, dict] = {}   # design id -> {ok, version, error, report, built_at, seconds}
         self.mtimes: dict[str, float] = {}
+        self.scene_mtimes: dict[str, float] = {}
+        self.scenes_primed = False
 
-    def build(self, name: str) -> dict:
-        src = DESIGNS / f"{name}.sculta"
-        out = BUILD / f"{name}.glb"
-        tmp = BUILD / f"{name}.tmp.glb"
+    def build(self, did: str) -> dict:
+        d = ws.resolve(did)
         t0 = time.time()
-        res = run_sculta(src, tmp, cwd=DESIGNS)
+        d.out.mkdir(parents=True, exist_ok=True)
+        tmp = d.out / f"{d.name}.tmp.glb"
+        if d.kind == "static":
+            res = {"ok": d.src.exists(), "error": "" if d.src.exists() else "dosya yok", "report": "Hazır model (derleme yok)."}
+        else:
+            res = run_source(d, tmp)
         with self.lock:
-            prev = self.status.get(name, {})
+            prev = self.status.get(d.id, {})
             st = {"ok": res["ok"], "error": res["error"], "report": res["report"],
                   "built_at": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": round(time.time() - t0, 2),
                   "version": prev.get("version", 0)}
             if res["ok"]:
-                os.replace(tmp, out)
+                if d.kind != "static":
+                    os.replace(tmp, d.glb)
                 st["version"] = prev.get("version", 0) + 1
             else:
                 tmp.unlink(missing_ok=True)
                 st["last_good_version"] = prev.get("version", 0)
-            self.status[name] = st
-        log("build", name, "OK" if res["ok"] else "FAILED", f"{st['seconds']}s")
+            self.status[d.id] = st
+        if res["ok"]:
+            POOL.submit(make_thumb, d)
+        log("build", d.id, "OK" if res["ok"] else "FAILED", f"{st['seconds']}s")
         return st
 
-    def get(self, name):
+    def get(self, did):
         with self.lock:
-            return dict(self.status.get(name, {}))
+            return dict(self.status.get(did, {}))
 
     def watch(self):
         while True:
             try:
-                for f in DESIGNS.glob("*.sculta"):
-                    m = f.stat().st_mtime
-                    if self.mtimes.get(f.stem) != m:
-                        self.mtimes[f.stem] = m
+                seen = set()
+                for d in ws.all_designs():
+                    seen.add(d.id)
+                    try:
+                        m = d.src.stat().st_mtime
+                    except OSError:
+                        continue
+                    if self.mtimes.get(d.id) != m:
+                        self.mtimes[d.id] = m
                         time.sleep(0.15)  # let the editor finish writing
-                        st = self.build(f.stem)
-                        hub.broadcast({"type": "build", "design": f.stem, "ok": st["ok"],
+                        st = self.build(d.id)
+                        hub.broadcast({"type": "build", "design": d.id, "ok": st["ok"],
                                        "version": st["version"], "error": st["error"]})
+                gone = set(self.mtimes) - seen
+                for g in gone:
+                    self.mtimes.pop(g, None)
+                    with self.lock:
+                        self.status.pop(g, None)
+                if gone:
+                    hub.broadcast({"type": "library"})
+                self.watch_scenes()
             except Exception as e:  # keep watching whatever happens
                 log("watch error", e)
             time.sleep(0.4)
+
+    def watch_scenes(self):
+        """A scene file written straight into <project>/.atolye/scenes/ goes on the stage, like one sent with present."""
+        for p in ws.projects().values():
+            sd = ws.scenes_dir(p)
+            if not sd.is_dir():
+                continue
+            for f in sd.glob("*.json"):
+                key, m = f"{p.id}/{f.stem}", f.stat().st_mtime
+                if self.scene_mtimes.get(key) != m:
+                    self.scene_mtimes[key] = m
+                    if self.scenes_primed:
+                        time.sleep(0.15)
+                        hub.broadcast({"type": "scene", "key": key, "show": True})
+        self.scenes_primed = True
+
+
+def run_source(d, out: Path, fast: bool = False) -> dict:
+    """Build one design into a GLB: a Sculta script, or the project's own command ({src}, {out}, {name})."""
+    if d.kind == "sculta":
+        return run_sculta(d.src, out, cwd=d.src.parent, fast=fast)
+    cmd = d.command.format(src=str(d.src), out=str(out), name=d.name)
+    try:
+        p = subprocess.run(cmd, cwd=d.project.root, shell=True, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=600, creationflags=NOWIN)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Derleme komutu 600 s içinde bitmedi (timeout).", "report": ""}
+    ok = p.returncode == 0 and out.exists()
+    err = "" if ok else (p.stderr.strip() or p.stdout.strip() or f"exit code {p.returncode}")[-4000:]
+    return {"ok": ok, "error": err, "report": (p.stdout or "")[-12000:]}
+
+
+def make_thumb(d):
+    """Small preview picture for the library (Sculta's own renderer, no browser needed)."""
+    try:
+        if d.kind != "sculta":
+            return
+        tmp = d.out / f"{d.name}.thumb.tmp.png"
+        subprocess.run([SCULTA, "render", "--scene", "--view", "iso", "--size", "320", "--out", str(tmp), str(d.src)],
+                       cwd=d.src.parent, capture_output=True, timeout=120, creationflags=NOWIN)
+        if tmp.exists():
+            os.replace(tmp, d.thumb)
+            hub.broadcast({"type": "thumb", "design": d.id})
+    except Exception as e:
+        log("thumb error", d.id, e)
 
 
 def run_sculta(src: Path, out: Path, cwd: Path, fast: bool = False) -> dict:
@@ -161,15 +228,17 @@ def extract_features(glb: Path) -> dict:
     return out
 
 
-def load_features(name: str, rev: str | None = None) -> dict:
+def load_features(did: str, rev: str | None = None) -> dict:
+    d = ws.resolve(did)
     if rev:
-        glb = rev_glb(name, rev)
+        glb = rev_glb(d, rev)
         fj = glb.with_suffix(".features.json")
     else:
-        glb, fj = BUILD / f"{name}.glb", BUILD / f"{name}.features.json"
+        glb, fj = d.glb, d.out / f"{d.name}.features.json"
     if not glb.exists():
         return {"cylinders": [], "planes": []}
     if not fj.exists() or fj.stat().st_mtime < glb.stat().st_mtime:
+        fj.parent.mkdir(parents=True, exist_ok=True)
         fj.write_text(json.dumps(extract_features(glb)), encoding="utf-8")
     return json.loads(fj.read_text(encoding="utf-8"))
 
@@ -177,26 +246,27 @@ def load_features(name: str, rev: str | None = None) -> dict:
 # --------------------------------------------------------------------------- animation (parameter sweeps)
 
 PARAM_RE = re.compile(r"^([A-Za-z_]\w*)\s*=\s*(-?\d+(?:\.\d+)?)\s*(?:#\s*(.*))?$", re.M)
-ANIM = BUILD / "anim"
 POOL = ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 4) - 1))
 
 
-def design_params(name: str) -> list[dict]:
-    text = (DESIGNS / f"{name}.sculta").read_text(encoding="utf-8")
+def _script(d) -> str:
+    return d.src.read_text(encoding="utf-8") if d.kind == "sculta" else ""
+
+
+def design_params(did: str) -> list[dict]:
     return [{"name": m.group(1), "value": float(m.group(2)), "comment": m.group(3) or ""}
-            for m in PARAM_RE.finditer(text) if not m.group(1).startswith("_")]
+            for m in PARAM_RE.finditer(_script(ws.resolve(did))) if not m.group(1).startswith("_")]
 
 
 ANIM_RE = re.compile(r"^#\s*@anim\s+([A-Za-z_]\w*)\s+(-?[\d.]+)\s+(-?[\d.]+)(?:\s+([\d.]+)s)?(?:\s+([\w-]+))?", re.M)
 EASE_ALIAS = {"ease-in-out": "smooth", "smooth": "smooth", "linear": "linear", "ease-in": "in", "in": "in", "ease-out": "out", "out": "out"}
 
 
-def design_anims(name: str) -> list[dict]:
+def design_anims(did: str) -> list[dict]:
     """Animation presets declared in the script: '# @anim <param> <from> <to> [<seconds>s] [easing]'."""
-    text = (DESIGNS / f"{name}.sculta").read_text(encoding="utf-8")
     return [{"param": m.group(1), "from": float(m.group(2)), "to": float(m.group(3)),
              "seconds": float(m.group(4) or 2), "easing": EASE_ALIAS.get((m.group(5) or "smooth").lower(), "smooth")}
-            for m in ANIM_RE.finditer(text)]
+            for m in ANIM_RE.finditer(_script(ws.resolve(did)))]
 
 
 def ease(t: float, kind: str) -> float:
@@ -209,34 +279,67 @@ def ease(t: float, kind: str) -> float:
     return 0.5 - 0.5 * math.cos(math.pi * t)  # smooth: slow start, slow stop
 
 
-def build_animation(name: str, tracks: list[dict], frames: int = 36, easing: str = "smooth") -> dict:
+def with_params(text: str, vals: dict) -> str:
+    for k, v in vals.items():
+        text = re.sub(rf"^{re.escape(k)}\s*=\s*[^#\n]*", f"{k} = {v:.6g} ", text, count=1, flags=re.M)
+    return text
+
+
+def _known_params(did: str, values: dict) -> dict:
+    known = {p["name"] for p in design_params(did)}
+    bad = [k for k in values if k not in known]
+    if bad:
+        raise ValueError(f"{did} betiğinde sayısal üst düzey parametre yok: {bad} (var olanlar: {sorted(known)})")
+    return {k: float(v) for k, v in values.items()}
+
+
+def build_animation(did: str, tracks: list[dict], frames: int = 36, easing: str = "smooth") -> dict:
     """Build one GLB per frame with the script's top-level parameters swept (sculta itself has no time)."""
-    text = (DESIGNS / f"{name}.sculta").read_text(encoding="utf-8")
-    known = {p["name"] for p in design_params(name)}
-    for tr in tracks:
-        if tr["param"] not in known:
-            raise ValueError(f"{name} betiğinde sayısal üst düzey parametre yok: {tr['param']} (var olanlar: {sorted(known)})")
+    d = ws.resolve(did)
+    text = _script(d)
+    _known_params(d.id, {tr["param"]: 0 for tr in tracks})
     frames = max(2, min(int(frames), 120))
     key = hashlib.sha1((text + json.dumps([tracks, frames, easing], sort_keys=True)).encode()).hexdigest()[:16]
-    d = ANIM / f"{name}-{key}"
-    d.mkdir(parents=True, exist_ok=True)
+    adir = d.out / "anim" / f"{d.name}-{key}"
+    adir.mkdir(parents=True, exist_ok=True)
     jobs, rows = [], []
     for i in range(frames):
         t = ease(i / (frames - 1), easing)
         vals = {tr["param"]: tr["from"] + (tr["to"] - tr["from"]) * t for tr in tracks}
-        src = text
-        for k, v in vals.items():
-            src = re.sub(rf"^{re.escape(k)}\s*=\s*[^#\n]*", f"{k} = {v:.6g} ", src, count=1, flags=re.M)
-        glb = d / f"f{i:03d}.glb"
-        rows.append({"url": f"/file/build/anim/{d.name}/{glb.name}", "values": {k: round(v, 4) for k, v in vals.items()}})
+        glb = adir / f"f{i:03d}.glb"
+        rows.append({"url": "/file/" + glb.relative_to(ROOT).as_posix(), "values": {k: round(v, 4) for k, v in vals.items()}})
         if not glb.exists():
-            sf = d / f"f{i:03d}.sculta"
-            sf.write_text(src, encoding="utf-8")
-            jobs.append(POOL.submit(run_sculta, sf, glb, DESIGNS, True))
+            sf = adir / f"f{i:03d}.sculta"
+            sf.write_text(with_params(text, vals), encoding="utf-8")
+            jobs.append(POOL.submit(run_sculta, sf, glb, d.src.parent, True))
     errors = [r["error"] for r in (j.result() for j in jobs) if not r["ok"]]
     if errors:
         raise RuntimeError("Bazı kareler derlenemedi: " + errors[0][:600])
-    return {"design": name, "key": key, "frames": rows, "tracks": tracks, "easing": easing}
+    return {"design": d.id, "key": key, "frames": rows, "tracks": tracks, "easing": easing}
+
+
+def build_variant(did: str, values: dict) -> dict:
+    """The same script with some parameters overridden, built aside (the script itself is not touched)."""
+    d = ws.resolve(did)
+    text, vals = _script(d), _known_params(did, values)
+    key = hashlib.sha1((text + json.dumps(vals, sort_keys=True)).encode()).hexdigest()[:16]
+    glb = d.out / "var" / f"{d.name}-{key}.glb"
+    if not glb.exists():
+        glb.parent.mkdir(parents=True, exist_ok=True)
+        sf = glb.with_suffix(".sculta")
+        sf.write_text(with_params(text, vals), encoding="utf-8")
+        res = run_sculta(sf, glb, d.src.parent, True)
+        if not res["ok"]:
+            raise RuntimeError(res["error"][:800])
+    return {"design": d.id, "url": "/file/" + glb.relative_to(ROOT).as_posix(), "values": vals}
+
+
+def write_params(did: str, values: dict) -> dict:
+    """Write new parameter values into the script; the watcher rebuilds it."""
+    d = ws.resolve(did)
+    vals = _known_params(did, values)
+    d.src.write_text(with_params(_script(d), vals), encoding="utf-8")
+    return {"design": d.id, "written": vals, "note": "Betik güncellendi; commit atılmadı."}
 
 
 # --------------------------------------------------------------------------- galleries (external GLB sets)
@@ -285,37 +388,142 @@ def gallery_index(gid) -> dict:
     return {"name": g.get("name", gid), "tools": cols, "prompts": prompts}
 
 
-def git(*args, check=False) -> str:
-    p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+def git(*args, cwd=None, check=False) -> str:
+    p = subprocess.run(["git", *args], cwd=cwd or ROOT, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", creationflags=NOWIN)
     if check and p.returncode:
         raise RuntimeError(p.stderr.strip())
     return p.stdout
 
 
-def history(name: str, limit=50) -> list[dict]:
-    out = git("log", f"-n{limit}", "--format=%H%x1f%h%x1f%ad%x1f%s", "--date=format:%Y-%m-%d %H:%M",
-              "--", f"designs/{name}.sculta")
+def history(did: str, limit=50) -> list[dict]:
+    """Commits that changed the script, newest first; follows renames, so 'path' is where the file was in that commit."""
+    d = ws.resolve(did)
+    if d.kind != "sculta" or not ws.git_top(d.src.parent):
+        return []
+    out = git("log", "--follow", f"-n{limit}", "--name-only", "--format=%x1e%H%x1f%h%x1f%ad%x1f%s",
+              "--date=format:%Y-%m-%d %H:%M", "--", d.src.name, cwd=d.src.parent)
     rows = []
-    for line in out.splitlines():
-        parts = line.split("\x1f")
+    for rec in out.split("\x1e")[1:]:
+        head, _, rest = rec.partition("\n")
+        parts = head.split("\x1f")
+        names = [x for x in rest.strip().splitlines() if x.strip()]
         if len(parts) == 4:
-            rows.append({"sha": parts[0], "short": parts[1], "date": parts[2], "subject": parts[3]})
+            rows.append({"sha": parts[0], "short": parts[1], "date": parts[2], "subject": parts[3], "path": names[-1] if names else None})
     return rows
 
 
-def rev_glb(name: str, sha: str) -> Path:
-    sha = "".join(c for c in sha if c in "0123456789abcdef")[:40]
-    out = REVS / f"{name}-{sha[:12]}.glb"
+REV_ALIAS = re.compile(r"(last|prev)(\d*)|head(?:~(\d+))?")
+
+
+def resolve_rev(d, rev):
+    """'last' / 'HEAD' = the design's newest commit, 'prev' / 'HEAD~1' = the one before (counted per design), or a sha."""
+    if not rev or rev == "live":
+        return rev
+    m = REV_ALIAS.fullmatch(str(rev).strip().lower())
+    if not m:
+        return rev
+    i = (0 if m.group(1) == "last" else int(m.group(2) or 1)) if m.group(1) else int(m.group(3) or 0)
+    h = history(d.id, 80)
+    if i >= len(h):
+        raise ValueError(f"{d.id}: '{rev}' için yeterli sürüm yok ({len(h)} commit var)")
+    return h[i]["sha"]
+
+
+def scene_for_viewer(key: str) -> dict:
+    """A stored scene with design names and revision aliases made concrete."""
+    s = ws.load_scene(key)
+    for b in s["blocks"]:
+        if isinstance(b, dict) and b.get("design") and b.get("type") in ("view", "compare", "params"):
+            try:
+                d = ws.resolve(b["design"], s["project"])
+                b["design"] = d.id
+                for k in ("rev", "compare", "a", "b"):
+                    if b.get(k):
+                        b[k] = resolve_rev(d, b[k])
+            except (ValueError, RuntimeError) as e:
+                b["error"] = str(e)
+    return s
+
+
+def _sha(s: str) -> str:
+    return "".join(c for c in str(s) if c in "0123456789abcdef")[:40]
+
+
+def rev_src(d, sha: str) -> Path:
+    sha = _sha(sha)
+    f = d.out / "rev" / f"{d.name}-{sha[:12]}{d.src.suffix}"
+    if not f.exists():
+        f.parent.mkdir(parents=True, exist_ok=True)
+        path = next((h["path"] for h in history(d.id, 500) if h["sha"].startswith(sha) and h.get("path")), None)
+        f.write_text(git("show", f"{sha}:{path}" if path else f"{sha}:./{d.src.name}", cwd=d.src.parent, check=True), encoding="utf-8")
+    return f
+
+
+def rev_glb(d, sha: str) -> Path:
+    if isinstance(d, str):
+        d = ws.resolve(d)
+    src = rev_src(d, sha)
+    out = src.with_suffix(".glb")
     if out.exists():
         return out
-    src_text = git("show", f"{sha}:designs/{name}.sculta", check=True)
-    src = REVS / f"{name}-{sha[:12]}.sculta"
-    src.write_text(src_text, encoding="utf-8")
-    res = run_sculta(src, out, cwd=DESIGNS)
+    res = run_sculta(src, out, cwd=d.src.parent, fast=True)  # old revisions: no lint, just the model
     if not res["ok"]:
         raise RuntimeError(res["error"])
     return out
+
+
+EXPORTS = ("step", "stl", "3mf", "obj", "glb")
+
+
+def export_model(d, fmt: str = "step", rev: str | None = None) -> Path:
+    """STEP (analytic B-rep where Sculta can lift it), STL, 3MF or OBJ of a design, cached until the script changes."""
+    fmt = fmt.lower().lstrip(".")
+    if fmt not in EXPORTS:
+        raise ValueError(f"Biçim {EXPORTS} içinden olmalı: {fmt!r}")
+    if fmt == "glb":
+        return rev_glb(d, rev) if rev else d.glb
+    if d.kind != "sculta":
+        raise ValueError(f"{fmt.upper()} yalnız Sculta betiklerinden üretilir ({d.id} hazır bir model).")
+    src = rev_src(d, rev) if rev else d.src
+    out = src.with_suffix("." + fmt) if rev else d.out / f"{d.name}.{fmt}"
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.stem + ".tmp." + fmt)
+    p = subprocess.run([SCULTA, "eval", "--scene", "--out", str(tmp), str(src)], cwd=d.src.parent, capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=NOWIN)
+    if p.returncode or not tmp.exists():
+        raise RuntimeError(f"{fmt.upper()} üretilemedi: " + (p.stderr.strip() or p.stdout.strip())[-600:])
+    os.replace(tmp, out)
+    return out
+
+
+def freecad_exe() -> str | None:
+    c = CFG.get("freecad_exe")
+    if c and Path(c).exists():
+        return c
+    w = shutil.which("freecad") or shutil.which("FreeCAD")
+    if w:
+        return w
+    bases = [Path(os.environ.get("LOCALAPPDATA", "")) / "Programs", Path(os.environ.get("ProgramFiles", "C:/Program Files")),
+             Path("/Applications"), Path("/usr/bin")]
+    for b in bases:
+        if b.is_dir():
+            for f in sorted(list(b.glob("FreeCAD*/bin/freecad.exe")) + list(b.glob("FreeCAD*/bin/FreeCAD.exe")), reverse=True):
+                return str(f)
+    return None
+
+
+def open_in_freecad(d, rev: str | None = None) -> dict:
+    exe = freecad_exe()
+    if not exe:
+        raise RuntimeError("FreeCAD bulunamadı. Kur (winget install FreeCAD.FreeCAD) ya da studio/config.local.json içine "
+                           '"freecad_exe" yaz.')
+    f = export_model(d, "step", rev)
+    subprocess.Popen([exe, str(f)], cwd=str(f.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True)
+    return {"design": d.id, "opened": str(f), "freecad": exe}
 
 
 # --------------------------------------------------------------------------- notes
@@ -323,12 +531,12 @@ def rev_glb(name: str, sha: str) -> Path:
 notes_lock = threading.Lock()
 
 
-def notes_path(name):
-    return DESIGNS / f"{name}.notes.json"
+def notes_path(did):
+    return ws.resolve(did).notes_path
 
 
-def load_notes(name) -> list[dict]:
-    p = notes_path(name)
+def load_notes(did) -> list[dict]:
+    p = notes_path(did)
     if not p.exists():
         return []
     try:
@@ -337,12 +545,12 @@ def load_notes(name) -> list[dict]:
         return []
 
 
-def save_notes(name, notes):
-    notes_path(name).write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
+def save_notes(did, notes):
+    notes_path(did).write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def head_short():
-    return git("rev-parse", "--short", "HEAD").strip()
+def head_short(did=None):
+    return git("rev-parse", "--short", "HEAD", cwd=ws.resolve(did).src.parent if did else ROOT).strip()
 
 
 # --------------------------------------------------------------------------- viewer hub (SSE)
@@ -354,7 +562,7 @@ class Hub:
         self.pending: dict[str, dict] = {}
         self.state: dict = {}         # last state reported by a viewer tab
         self.selection: dict = {}     # last pick / measurement
-        self.current = CFG.get("default_design")
+        self.current = None
         self.tabs: dict[str, queue.Queue] = {}  # tab id -> queue
         self.active = None                       # tab the user is looking at; commands go there
         self.tabinfo: dict[str, dict] = {}       # tab -> {visible, focused, t}
@@ -502,34 +710,59 @@ def watch_viewer():
             pass
 
 
-def designs_list():
+def designs_list(pid: str | None = None):
     rows = []
-    for f in sorted(DESIGNS.glob("*.sculta"), key=lambda f: -f.stat().st_mtime):
-        st = builds.get(f.stem)
-        n_open = sum(1 for n in load_notes(f.stem) if n.get("status") == "open")
-        rows.append({"name": f.stem, "modified": time.strftime("%Y-%m-%d %H:%M:%S",
-                                                               time.localtime(f.stat().st_mtime)),
-                     "build_ok": st.get("ok"), "version": st.get("version", 0), "open_notes": n_open})
+    for p in ws.projects().values():
+        if pid and p.id != pid:
+            continue
+        for d in p.designs().values():
+            try:
+                mt = d.src.stat().st_mtime
+            except OSError:
+                continue
+            st = builds.get(d.id)
+            notes = ws._read_json(d.notes_path, []) if d.notes_path.exists() else []
+            rows.append({"id": d.id, "name": d.name, "project": p.id, "project_name": p.name, "kind": d.kind,
+                         "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt)), "mtime": mt,
+                         "build_ok": st.get("ok"), "version": st.get("version", 0),
+                         "open_notes": sum(1 for n in notes if n.get("status") == "open"), "thumb": d.thumb.exists()})
+    rows.sort(key=lambda r: -r["mtime"])
     return rows
+
+
+def projects_list():
+    ds = designs_list()
+    return [{**p.info(), "designs": sum(1 for d in ds if d["project"] == p.id),
+             "open_requests": len(ws.open_requests(p.id)), "scenes": len(ws.list_scenes(p.id))}
+            for p in ws.projects().values()]
 
 
 def current_design():
     d = hub.state.get("design")
-    if d and (DESIGNS / f"{d}.sculta").exists():
-        return d
-    if hub.current and (DESIGNS / f"{hub.current}.sculta").exists():
-        return hub.current
+    if d:
+        try:
+            return ws.resolve(d).id
+        except ValueError:
+            pass
     ds = designs_list()
-    return ds[0]["name"] if ds else None
+    return ds[0]["id"] if ds else None
 
 
-# --------------------------------------------------------------------------- MCP tools
+def current_project():
+    p = hub.state.get("project")
+    if p and p in ws.projects():
+        return p
+    d = current_design()
+    return d.split("/")[0] if d else None
+
+
+# --------------------------------------------------------------------------- agent tools (MCP and /api/tool)
 
 def _design_arg(args):
     name = args.get("design") or current_design()
-    if not name or not (DESIGNS / f"{name}.sculta").exists():
-        raise ValueError(f"Tasarım bulunamadı: {name!r}. list_designs ile bakın.")
-    return name
+    if not name:
+        raise ValueError("Hiç tasarım yok. Önce bir proje (new_project) ve designs/<ad>.sculta oluşturun.")
+    return ws.resolve(name, args.get("project") or hub.state.get("project")).id
 
 
 def _vp(a, params):
@@ -539,14 +772,15 @@ def _vp(a, params):
 
 
 def t_list_designs(a):
-    return {"designs": designs_list(), "viewer_url": URL, "viewer_tabs": hub.count()}
+    return {"designs": [{k: v for k, v in d.items() if k != "mtime"} for d in designs_list(a.get("project"))],
+            "viewer_url": URL, "viewer_tabs": hub.count()}
 
 
 def t_open_design(a):
     name = _design_arg(a)
     hub.current = name
     if hub.count() == 0:
-        webbrowser.open(URL + f"?design={name}")
+        webbrowser.open(URL + f"?design={quote(name)}")
         return {"opened": name, "note": "Tarayıcıda yeni viewer sekmesi açıldı."}
     return hub.call("open_design", _vp(a, {"name": name, "rev": a.get("rev"), "label": a.get("label")}))
 
@@ -570,28 +804,49 @@ def t_set_view(a):
     return hub.call("set_view", _vp(a, {k: a[k] for k in ("view", "eye", "target", "up", "fit", "ortho", "zoom") if k in a}))
 
 
+def _shot_result(png: bytes, a: dict, src: str, viewports=None):
+    path = Path(a["out"]) if a.get("out") else SHOTS / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+    meta = {"saved": str(path), "source": src, "viewports": [
+        {k: v.get(k) for k in ("index", "design", "rev", "label", "camera", "display", "section")} for v in viewports or []]}
+    return [{"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"},
+            {"type": "text", "text": json.dumps(meta, ensure_ascii=False)}]
+
+
+def _sculta_shot(did: str, a: dict, why: str = ""):
+    """Picture from Sculta's own renderer: exact for the script on disk, and the user's screen is left alone."""
+    d = ws.resolve(did)
+    if d.kind != "sculta":
+        raise RuntimeError(f"{d.id} ekranda açık değil ve Sculta betiği olmadığı için ayrıca çizilemiyor; önce open_design.")
+    out = SHOTS / f"{d.name}-sculta-{int(time.time() * 1000)}.png"
+    view = a.get("view") if a.get("view") in ("quad", "front", "back", "right", "left", "top", "iso") else "iso"
+    p = subprocess.run([SCULTA, "render", "--scene", "--view", view, "--size", str(a.get("width") or 900),
+                        "--out", str(out), str(d.src)], cwd=d.src.parent, capture_output=True, text=True, creationflags=NOWIN)
+    if p.returncode or not out.exists():
+        raise RuntimeError(f"sculta render başarısız: {p.stderr[-500:]} {why}")
+    png = out.read_bytes()
+    out.unlink(missing_ok=True)
+    return _shot_result(png, a, f"sculta render, view {view}" + (f" ({why})" if why else ""), [{"design": d.id}])
+
+
 def t_screenshot(a):
+    a = dict(a)
+    if a.get("design"):
+        want = _design_arg(a)
+        if a.get("viewport") is None:
+            vps = (hub.state or {}).get("viewports") or []
+            idx = next((v.get("index") for v in vps if v.get("design") == want and not v.get("rev")), None)
+            if idx is None or a.get("view") == "quad" or hub.count() == 0:
+                return _sculta_shot(want, a, "tasarım ekranda açık değil" if idx is None else "")
+            a["viewport"] = idx
     params = _vp(a, {"width": a.get("width"), "height": a.get("height"), "labels": a.get("labels", True),
                      **{k: a[k] for k in ("view", "eye", "target", "up", "fit", "zoom") if k in a}})
     try:
         res = hub.call("screenshot", params, timeout=40)
-        png = base64.b64decode(res["png"].split(",", 1)[1])
-        src = "viewer"
     except RuntimeError as e:
-        name = _design_arg(a)
-        out = SHOTS / f"{name}-sculta-{int(time.time())}.png"
-        p = subprocess.run([SCULTA, "render", "--scene", "--view", "iso", "--size", str(a.get("width") or 800),
-                            "--out", str(out), str(DESIGNS / f"{name}.sculta")], cwd=DESIGNS,
-                           capture_output=True, text=True, creationflags=NOWIN)
-        if p.returncode or not out.exists():
-            raise RuntimeError(f"{e}; sculta render de başarısız: {p.stderr[-500:]}")
-        png, src, res = out.read_bytes(), f"sculta render ({e})", {}
-    path = SHOTS / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
-    path.write_bytes(png)
-    meta = {"saved": str(path), "source": src, "viewports": [
-        {k: v.get(k) for k in ("index", "design", "rev", "label", "camera", "display", "section")} for v in res.get("viewports", [])]}
-    return [{"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"},
-            {"type": "text", "text": json.dumps(meta, ensure_ascii=False)}]
+        return _sculta_shot(_design_arg(a), a, str(e))
+    return _shot_result(base64.b64decode(res["png"].split(",", 1)[1]), a, "viewer", res.get("viewports"))
 
 
 def t_get_notes(a):
@@ -627,7 +882,7 @@ def t_get_selection(a):
 
 
 def t_get_gestures(a):
-    name = a.get("design") or current_design()
+    name = _design_arg(a)
     with hub.lock:
         gs = [g for g in hub.gestures if g["design"] == name and (a.get("all") or not g.get("read"))]
         for g in gs:
@@ -640,7 +895,7 @@ def t_get_gestures(a):
 
 
 def t_clear_gestures(a):
-    name = a.get("design") or current_design()
+    name = _design_arg(a)
     ids = a.get("ids")
     nums = a.get("numbers")
     with hub.lock:
@@ -705,8 +960,10 @@ def t_eval_js(a):
 
 def t_animate(a):
     p = {k: a[k] for k in ("action", "design", "tracks", "frames", "easing", "fps", "loop", "t", "seconds") if k in a}
+    if a.get("design"):
+        p["design"] = _design_arg(a)
     if a.get("preset"):
-        name = a.get("design") or current_design()
+        name = _design_arg(a)
         pr = next((x for x in design_anims(name) if x["param"] == a["preset"]), None)
         if not pr:
             raise ValueError(f"{name} betiğinde '# @anim {a['preset']} ...' satırı yok; var olanlar: {[x['param'] for x in design_anims(name)]}")
@@ -733,6 +990,113 @@ def t_open_gallery(a):
     return hub.call("gallery", {"gallery": a["gallery"], "prompt": a.get("prompt")}, timeout=90)
 
 
+def t_list_projects(a):
+    return {"projects": projects_list(), "new_projects_go_to": str(ws.WORKSPACE)}
+
+
+def t_new_project(a):
+    p = ws.new_project(a["name"], a.get("description", ""))
+    hub.broadcast({"type": "library"})
+    return {**p.info(), "designs_dir": str(p.root / "designs")}
+
+
+def t_init_project(a):
+    p = ws.init_project(Path(a["path"]), a.get("name"), a.get("description", ""))
+    hub.broadcast({"type": "library"})
+    return p.info()
+
+
+def t_get_state(a):
+    s = hub.state or {}
+    pid = current_project()
+    with hub.lock:
+        marks = [g for g in hub.gestures if not g.get("read") and (not pid or g["design"].startswith(pid + "/"))]
+    vps = [{k: v.get(k) for k in ("index", "design", "rev", "label", "camera", "section", "display", "compare", "hidden_parts",
+                                  "animation", "model_bbox_mm")} | {"measures": len(v.get("measures") or [])}
+           for v in s.get("viewports") or []]
+    return {"viewer_tabs": hub.count(), "viewer_url": URL, "ui": s.get("ui"), "project": pid, "design": current_design(),
+            "rev": s.get("rev"), "scene": s.get("scene"), "layout": s.get("layout"), "active_viewport": s.get("active"),
+            "viewports": vps, "tray": s.get("tray") or [],
+            "selection": hub.selection.get("selection"), "selection_measure": hub.selection.get("measure"),
+            "waiting_for_you": {"requests": [{"id": r["id"], "text": r["text"], "at": r["at"]} for r in ws.open_requests(pid)],
+                                "open_notes": sum(d["open_notes"] for d in designs_list(pid)),
+                                "unread_marks": [f"✎{g['n']} {g['design']}" for g in marks]},
+            "recent_events": hub.events[-6:]}
+
+
+def t_get_inbox(a):
+    pid = a.get("project") or (None if a.get("all_projects") else current_project())
+    notes = []
+    for d in designs_list(pid):
+        if d["open_notes"]:
+            notes += [{"design": d["id"], **n} for n in load_notes(d["id"]) if n.get("status") == "open"]
+    with hub.lock:
+        marks = [{k: g.get(k) for k in ("design", "n", "kind", "shape", "parts", "features_touched", "measurement", "at")}
+                 for g in hub.gestures if not g.get("read") and (not pid or g["design"].startswith(pid + "/"))]
+    return {"project": pid, "requests": ws.open_requests(pid), "open_notes": notes, "unread_marks": marks,
+            "info": "requests: resolve_request(id, reply) ile kapat. open_notes: resolve_note. unread_marks: ayrıntı için "
+                    "get_gestures(design). Bir isteğin context.shot alanı kullanıcının o an gördüğü ekranın PNG yoludur."}
+
+
+def t_resolve_request(a):
+    r = ws.resolve_request(a["id"], a.get("reply", ""), a.get("project"))
+    hub.broadcast({"type": "inbox", "project": r.get("project")})
+    return r
+
+
+def t_present(a):
+    scene = a.get("scene") if a.get("scene") is not None else {k: a[k] for k in ("id", "title", "blocks", "project", "note") if k in a}
+    if isinstance(scene, str):
+        scene = json.loads(scene)
+    if a.get("id") and not scene.get("id"):
+        scene["id"] = a["id"]
+    r = ws.save_scene(scene, a.get("project") or scene.get("project") or current_project(), by=a.get("by") or "ajan")
+    builds.scene_mtimes[r["key"]] = Path(r["path"]).stat().st_mtime
+    if hub.count() == 0:
+        webbrowser.open(URL + "?scene=" + quote(r["key"]))
+    else:
+        hub.broadcast({"type": "scene", "key": r["key"], "show": a.get("show", True)})
+    return {**r, "info": "Sahne ekranda. Düğme ya da kaydırıcı koyduysan wait_for_user ile kullanıcıyı bekle."}
+
+
+def t_list_scenes(a):
+    return {"scenes": [{k: v for k, v in s.items() if k != "mtime"} for s in ws.list_scenes(a.get("project"))][-int(a.get("limit", 30)):]}
+
+
+def t_get_scene(a):
+    return ws.load_scene(a["key"])
+
+
+def t_show_scene(a):
+    ws.load_scene(a["key"])
+    return hub.call("show_scene", {"key": a["key"]})
+
+
+def t_set_ui(a):
+    return hub.call("ui", {"mode": a.get("mode", "explore")})
+
+
+def t_export(a):
+    d = ws.resolve(_design_arg(a))
+    fmt = (a.get("format") or "step").lower()
+    f = export_model(d, fmt, resolve_rev(d, a.get("rev")))
+    if a.get("out"):
+        shutil.copyfile(f, a["out"])
+        f = Path(a["out"])
+    return {"design": d.id, "format": fmt, "path": str(f), "bytes": f.stat().st_size}
+
+
+def t_open_freecad(a):
+    return open_in_freecad(ws.resolve(_design_arg(a)), a.get("rev"))
+
+
+def t_set_params(a):
+    did = _design_arg(a)
+    if a.get("preview"):
+        return build_variant(did, a["values"])
+    return write_params(did, a["values"])
+
+
 def t_rebuild(a):
     name = _design_arg(a)
     st = builds.build(name)
@@ -741,7 +1105,7 @@ def t_rebuild(a):
 
 
 PT = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
-DES = {"type": "string", "description": "Design name (designs/<name>.sculta). Default: the design in the active viewport."}
+DES = {"type": "string", "description": "Design id 'project/name' (a bare name works when it is unique). Default: the design on screen."}
 VP = {"type": "integer", "description": "Viewport index (0-3). Default: the active viewport."}
 ITEM = {"type": "object", "description":
         "One annotation, mm in the Sculta frame. type 'dist' {a,b,text?} dimension line; 'circle' {center,axis,diameter|r,text?}; "
@@ -778,11 +1142,12 @@ TOOLS = [
     ("compare", t_compare, "Overlay another revision of the same design as an orange ghost (rev sha, 'live' for the working copy, null to remove).",
      {"rev": {"type": ["string", "null"]}, "viewport": VP}),
     ("screenshot", t_screenshot,
-     "PNG of what the viewer shows (all viewports in a grid, or one with viewport=i), with labels. Give view/eye/target/fit/zoom to shoot "
-     "from another angle WITHOUT moving the user's camera (prefer this over set_view for your own shots). Falls back to a Sculta render if no viewer is open.",
+     "PNG for you to look at. With design: that design (from the viewer when it is on screen, with the user's annotations; otherwise "
+     "Sculta's own render, which does not disturb the screen; view 'quad' gives four views at once). Without design: what the viewer "
+     "shows (all viewports, or viewport=i). view/eye/target/fit/zoom shoot from another angle WITHOUT moving the user's camera.",
      {"width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean"}, "viewport": VP, "design": DES,
-      "view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom"]}, "eye": PT, "target": PT, "up": PT,
-      "fit": {"type": "boolean"}, "zoom": {"type": "number"}}),
+      "view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom", "quad"]}, "eye": PT, "target": PT, "up": PT,
+      "fit": {"type": "boolean"}, "zoom": {"type": "number"}, "out": {"type": "string", "description": "file to write the PNG to"}}),
     ("annotate", t_annotate, "Draw dimension lines, circles, labels, arrows or polylines on the model (shown in purple, listed in the side panel).",
      {"items": {"type": "array", "items": ITEM}, "clear": {"type": "boolean", "description": "remove earlier agent annotations first"}, "viewport": VP}),
     ("clear_annotations", t_clear_annotations, "Remove the agent's annotations from a viewport.", {"viewport": VP}),
@@ -794,7 +1159,7 @@ TOOLS = [
     ("close_panel", t_close_panel, "Close one panel (id) or all panels.", {"id": {"type": "string"}}),
     ("wait_for_user", t_wait_for_user,
      "Block until the user does something in the viewer (presses a panel button, adds a note, makes a measurement, clicks a point), up to timeout s (max 110).",
-     {"timeout": {"type": "number"}, "types": {"type": "array", "items": {"type": "string", "enum": ["choice", "note", "measure", "pick", "gesture", "panel_closed"]}}}),
+     {"timeout": {"type": "number"}, "types": {"type": "array", "items": {"type": "string", "enum": ["choice", "request", "params", "note", "measure", "pick", "gesture", "panel_closed"]}}}),
     ("get_gestures", t_get_gestures,
      "The user's laser-pointer marks (✎1, ✎2 ... drawn on the model with L / İşaretle): path points (mm), parts and holes/faces it "
      "touched, whether it circled a region and what is inside it, camera. Returns the ones you have not read yet (all=true for every mark). "
@@ -830,8 +1195,44 @@ TOOLS = [
      "labelled with its name, tokens and time. gallery id (default the first), prompt id (e.g. p7_pillow_block).",
      {"gallery": {"type": "string"}, "prompt": {"type": "string"}}),
     ("rebuild", t_rebuild, "Rebuild a design now and return the Sculta report (the watcher also rebuilds on save).", {"design": DES}),
+    ("list_projects", t_list_projects, "Projects the viewer knows (id, name, folder, design count, open requests, scenes).", {}),
+    ("new_project", t_new_project,
+     "Create a project folder with git, a manifest and designs/ in the Atölye3D workspace. Use it when the user starts a new thing "
+     "and the current folder is not a project.", {"name": {"type": "string"}, "description": {"type": "string"}}),
+    ("init_project", t_init_project, "Register an existing folder as a project (writes atolye3d.json there if missing).",
+     {"path": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}}),
+    ("get_state", t_get_state,
+     "What the user has on screen right now: ui (stage|explore), project, design, revision, scene, viewports with cameras/sections, "
+     "the live selection and its measurement, the compare tray, and what is waiting for you (requests, notes, marks).", {}),
+    ("get_inbox", t_get_inbox,
+     "Everything the user left for you: requests sent with 'Ajana gönder' (text plus context: design, revision, selection, "
+     "measurements, marks, camera, screenshot path), open notes and unread laser marks. Default: the project on screen.",
+     {"project": {"type": "string"}, "all_projects": {"type": "boolean"}}),
+    ("resolve_request", t_resolve_request, "Close a request from the inbox with a one-line reply the user sees in the viewer.",
+     {"id": {"type": "string"}, "reply": {"type": "string"}, "project": {"type": "string"}}),
+    ("present", t_present,
+     "Put a scene on the stage (Sahne): one full page you compose. scene = {title, id?, blocks:[...]}; a 12-column grid, each block "
+     "may give w (1-12) and h (px). Blocks: view {design, rev?, label?, view|eye+target, display{mode,part_colors,explode}, "
+     "section{axis,offset,flip}, parts{visible,ghost}, annotations:[annotate items], anim{preset | param,from,to,seconds}, compare:rev}; "
+     "compare {design, a:rev, b:rev|'live', mode:'side'|'ghost'}; params {design, names?} sliders bound to script parameters; "
+     "text {md} (markdown, $math$ and $$math$$ typeset); table {columns, rows, caption?}; image {src, caption?}; "
+     "chart {kind:'line'|'bar', x:[...], series:[{name, y:[...]}], x_label?, y_label?}; choices {id, prompt?, options:[{id,label}]}; "
+     "html {html, h} (sandboxed free canvas). Same id replaces the scene. Scenes are files in <project>/.atolye/scenes/.",
+     {"scene": {"type": "object"}, "project": {"type": "string"}, "show": {"type": "boolean"}}),
+    ("list_scenes", t_list_scenes, "Scenes shown so far (key, title, project, who made it).", {"project": {"type": "string"}, "limit": {"type": "integer"}}),
+    ("get_scene", t_get_scene, "The JSON of one scene (key = project/id).", {"key": {"type": "string"}}),
+    ("show_scene", t_show_scene, "Bring an earlier scene back on the stage.", {"key": {"type": "string"}}),
+    ("set_ui", t_set_ui, "Switch the viewer between 'stage' (Sahne) and 'explore' (Keşfet).", {"mode": {"type": "string", "enum": ["stage", "explore"]}}),
+    ("export", t_export, "Write a design as step (B-rep), stl, 3mf, obj or glb and return the file path; out copies it somewhere.",
+     {"design": DES, "format": {"type": "string", "enum": list(EXPORTS)}, "rev": {"type": "string"}, "out": {"type": "string"}}),
+    ("open_freecad", t_open_freecad, "Open the design's STEP in FreeCAD on the user's screen (deep inspection, drawings).",
+     {"design": DES, "rev": {"type": "string"}}),
+    ("set_params", t_set_params,
+     "Write numeric top-level parameters into the script ({name: value}); preview=true only builds a variant and returns its GLB url.",
+     {"design": DES, "values": {"type": "object"}, "preview": {"type": "boolean"}}),
 ]
-REQUIRED = {"resolve_note": ["id"], "eval_js": ["code"]}
+REQUIRED = {"resolve_note": ["id"], "eval_js": ["code"], "new_project": ["name"], "init_project": ["path"], "resolve_request": ["id"],
+            "present": ["scene"], "get_scene": ["key"], "show_scene": ["key"], "set_ui": ["mode"], "set_params": ["values"]}
 TOOL_FN = {n: f for n, f, _, _ in TOOLS}
 
 
@@ -844,9 +1245,9 @@ def mcp_handle(msg: dict):
             result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                       "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": {"name": "atolye3d", "version": "0.1.0"},
-                      "instructions": "Live viewer for Sculta designs in " + str(DESIGNS) +
-                                      ". Points are in mm, Sculta frame (Z up). Read the user's notes with get_notes, "
-                                      "look with set_view/screenshot, resolve notes after fixing them."}
+                      "instructions": "Atölye3D: live viewer for Sculta designs across projects. Points are mm, Sculta frame "
+                                      "(Z up). Start with get_inbox and get_state; show things with present (a scene); "
+                                      "look with screenshot. Full guide: skills/atolye3d/SKILL.md in " + str(ROOT)}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
@@ -879,7 +1280,8 @@ def mcp_handle(msg: dict):
 
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".glb": "model/gltf-binary", ".png": "image/png",
-        ".json": "application/json", ".svg": "image/svg+xml"}
+        ".json": "application/json", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".webp": "image/webp", ".gif": "image/gif", ".step": "model/step", ".stl": "model/stl", ".3mf": "model/3mf", ".obj": "model/obj"}
 
 
 class H(BaseHTTPRequestHandler):
@@ -935,7 +1337,31 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/ping":
                 return self._send(200, {"ok": True, "app": "atolye3d", "tabs": hub.count()})
             if path == "/api/designs":
-                return self._send(200, {"designs": designs_list(), "current": current_design()})
+                return self._send(200, {"designs": designs_list(), "projects": projects_list(), "current": current_design(),
+                                        "freecad": bool(freecad_exe())})
+            if path == "/thumb":
+                f = ws.resolve(q["design"]).thumb
+                return self._file(f) if f.exists() else self._send(404, {"error": "no thumb"})
+            if path == "/export":
+                d = ws.resolve(q["design"])
+                f = export_model(d, q.get("format", "step"), q.get("rev"))
+                name = d.name + (f"-{q['rev'][:7]}" if q.get("rev") else "") + f.suffix
+                return self._send(200, f.read_bytes(), MIME.get(f.suffix, "application/octet-stream"),
+                                  {"Content-Disposition": f'attachment; filename="{name}"'})
+            if path == "/api/scenes":
+                return self._send(200, {"scenes": ws.list_scenes(q.get("project"))})
+            if path == "/api/scene":
+                return self._send(200, scene_for_viewer(q["key"]))
+            if path == "/api/inbox":
+                pid = q.get("project") or current_project()
+                return self._send(200, {"project": pid, "requests": ws.load_inbox(pid) if pid else []})
+            if path.startswith("/pfile/"):
+                pid, _, rel = path[len("/pfile/"):].partition("/")
+                root = ws.project(pid).root.resolve()
+                f = (root / rel).resolve()
+                if root in f.parents and f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"):
+                    return self._file(f)
+                return self._send(404, {"error": "not found"})
             if path == "/api/status":
                 name = q.get("design") or current_design()
                 return self._send(200, {"design": name, "build": builds.get(name)})
@@ -964,14 +1390,13 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"features": load_features(q["design"], q.get("rev"))})
             if path.startswith("/file/"):
                 f = (ROOT / path[len("/file/"):]).resolve()
-                if any(d.resolve() in f.parents for d in (BUILD, DESIGNS)) and f.is_file():
+                if BUILD.resolve() in f.parents and f.is_file():
                     return self._file(f)
                 return self._send(404, {"error": "not found"})
             if path.startswith("/model/") and path.endswith(".glb"):
                 name = path[len("/model/"):-4]
-                if "/" in name or "\\" in name or ".." in name:
-                    return self._send(400, {"error": "bad name"})
-                f = rev_glb(name, q["rev"]) if q.get("rev") else BUILD / f"{name}.glb"
+                d = ws.resolve(name)
+                f = rev_glb(d, resolve_rev(d, q["rev"])) if q.get("rev") else d.glb
                 if not f.exists():
                     return self._send(404, {"error": "model not built", "build": builds.get(name)})
                 return self._file(f)
@@ -996,6 +1421,55 @@ class H(BaseHTTPRequestHandler):
                 if not out:
                     return self._send(202, b"")
                 return self._send(200, out)
+            if path == "/api/tool":
+                fn = TOOL_FN.get(body.get("name"))
+                if not fn:
+                    return self._send(200, {"ok": False, "error": f"bilinmeyen araç: {body.get('name')} (var olanlar: {sorted(TOOL_FN)})"})
+                try:
+                    res = fn(body.get("args") or {})
+                    if isinstance(res, list) and res and all(isinstance(x, dict) and x.get("type") in ("image", "text") for x in res):
+                        res = json.loads(next((x["text"] for x in res if x["type"] == "text"), "{}"))  # pictures stay on disk
+                    return self._send(200, {"ok": True, "result": res})
+                except Exception as e:
+                    return self._send(200, {"ok": False, "error": str(e)})
+            if path == "/api/shutdown":
+                self._send(200, {"ok": True})
+                threading.Timer(0.3, lambda: os._exit(0)).start()
+                return
+            if path == "/api/scene":
+                return self._send(200, t_present({"scene": body.get("scene"), "project": body.get("project"), "by": body.get("by") or "kullanıcı"}))
+            if path == "/api/scene/delete":
+                r = ws.delete_scene(body["key"])
+                builds.scene_mtimes.pop(body["key"], None)
+                hub.broadcast({"type": "scenes"})
+                return self._send(200, r)
+            if path == "/api/inbox":
+                ctx = body.get("context") or {}
+                if body.get("png"):
+                    shot = SHOTS / f"istek-{time.strftime('%Y%m%d-%H%M%S')}.png"
+                    shot.write_bytes(base64.b64decode(body["png"].split(",", 1)[1]))
+                    ctx["shot"] = str(shot)
+                r = ws.add_request(body["project"], body.get("text", ""), ctx)
+                hub.event({"type": "request", "project": body["project"], "request": r})
+                hub.broadcast({"type": "inbox", "project": body["project"]})
+                return self._send(200, r)
+            if path == "/api/inbox/resolve":
+                return self._send(200, t_resolve_request(body))
+            if path == "/api/variant":
+                return self._send(200, build_variant(body["design"], body.get("values") or {}))
+            if path == "/api/params/write":
+                r = write_params(body["design"], body.get("values") or {})
+                hub.event({"type": "params", "design": r["design"], "values": r["written"], "scene": body.get("scene")})
+                return self._send(200, r)
+            if path == "/api/freecad":
+                return self._send(200, open_in_freecad(ws.resolve(body["design"]), body.get("rev")))
+            if path == "/api/thumb":
+                d = ws.resolve(body["design"])
+                d.out.mkdir(parents=True, exist_ok=True)
+                d.thumb.write_bytes(base64.b64decode(body["png"].split(",", 1)[1]))
+                return self._send(200, {"ok": True})
+            if path == "/api/project/new":
+                return self._send(200, t_new_project(body))
             if path == "/api/cmd-result":
                 hub.resolve(body.get("id"), body)
                 return self._send(200, {"ok": True})
@@ -1043,7 +1517,7 @@ class H(BaseHTTPRequestHandler):
                 note = {"id": uuid.uuid4().hex[:8], "status": "open", "text": body["text"],
                         "point": body["point"], "normal": body.get("normal"), "part": body.get("part"),
                         "feature": body.get("feature"),
-                        "camera": body.get("camera"), "rev": body.get("rev") or head_short(),
+                        "camera": body.get("camera"), "rev": body.get("rev") or head_short(name),
                         "created": time.strftime("%Y-%m-%d %H:%M:%S")}
                 with notes_lock:
                     notes = load_notes(name)
@@ -1068,7 +1542,7 @@ class H(BaseHTTPRequestHandler):
         self._send(200 if urlparse(self.path).path == "/mcp" else 404, b"")
 
     def _file(self, f: Path):
-        self._send(200, f.read_bytes(), MIME.get(f.suffix, "application/octet-stream"))
+        self._send(200, f.read_bytes(), MIME.get(f.suffix.lower(), "application/octet-stream"))
 
     def _sse(self, tab=None):
         self.send_response(200)
@@ -1102,7 +1576,7 @@ def main():
     srv.daemon_threads = True
     threading.Thread(target=builds.watch, daemon=True).start()
     threading.Thread(target=watch_viewer, daemon=True).start()
-    log("Atölye3D on", URL, "| designs:", DESIGNS)
+    log("Atölye3D on", URL, "| projects:", ", ".join(f"{p.id} ({p.root})" for p in ws.projects().values()) or "none")
     if "--open" in sys.argv:
         webbrowser.open(URL)
     srv.serve_forever()
