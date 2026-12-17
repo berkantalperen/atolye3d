@@ -239,6 +239,52 @@ def build_animation(name: str, tracks: list[dict], frames: int = 36, easing: str
     return {"design": name, "key": key, "frames": rows, "tracks": tracks, "easing": easing}
 
 
+# --------------------------------------------------------------------------- galleries (external GLB sets)
+# config "galleries": [{"id", "name", "root", "glob", "fields": [...path parts...], "group": "prompt", "column": "tool",
+#                       "label": "agent", "labels": {raw: display}, "prompt_text": "prompts/{prompt}.txt",
+#                       "stats_csv": "results/all_runs.csv", "column_order": [...]}]
+
+def gallery_cfg(gid):
+    for g in CFG.get("galleries", []):
+        if g["id"] == gid:
+            return g
+    raise ValueError(f"galeri yok: {gid}")
+
+
+def gallery_index(gid) -> dict:
+    import csv
+    g = gallery_cfg(gid)
+    root = Path(g["root"])
+    stats = {}
+    if g.get("stats_csv") and (root / g["stats_csv"]).exists():
+        with open(root / g["stats_csv"], encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                stats[(r.get(g.get("label", "agent")), r.get(g.get("column", "tool")), r.get(g.get("group", "prompt")))] = {
+                    k: (float(v) if v.replace(".", "", 1).isdigit() else v) for k, v in r.items()}
+    groups: dict[str, list] = {}
+    for f in sorted(root.glob(g["glob"])):
+        parts = f.relative_to(root).parts
+        if len(parts) < len(g["fields"]):
+            continue
+        fv = dict(zip(g["fields"], parts))
+        grp, col, lab = fv.get(g.get("group", "prompt")), fv.get(g.get("column", "tool")), fv.get(g.get("label", "agent"))
+        groups.setdefault(grp, []).append({
+            "tool": col, "agent": lab, "label": g.get("labels", {}).get(lab, lab),
+            "url": f"/gal/{gid}/" + "/".join(parts), "stats": stats.get((lab, col, grp))})
+    cols = g.get("column_order") or sorted({i["tool"] for items in groups.values() for i in items})
+    order = list(g.get("labels", {}).keys())
+    prompts = []
+    for grp in sorted(groups):
+        items = sorted(groups[grp], key=lambda i: (order.index(i["agent"]) if i["agent"] in order else 99, i["agent"]))
+        text = ""
+        if g.get("prompt_text"):
+            pt = root / g["prompt_text"].format(prompt=grp)
+            if pt.exists():
+                text = pt.read_text(encoding="utf-8").strip()
+        prompts.append({"id": grp, "title": grp.replace("_", " "), "text": text, "items": items})
+    return {"name": g.get("name", gid), "tools": cols, "prompts": prompts}
+
+
 def git(*args, check=False) -> str:
     p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", creationflags=NOWIN)
@@ -468,8 +514,9 @@ def designs_list():
 
 
 def current_design():
-    if hub.state.get("design"):
-        return hub.state["design"]
+    d = hub.state.get("design")
+    if d and (DESIGNS / f"{d}.sculta").exists():
+        return d
     if hub.current and (DESIGNS / f"{hub.current}.sculta").exists():
         return hub.current
     ds = designs_list()
@@ -677,6 +724,15 @@ def t_get_params(a):
     return {"design": name, "params": design_params(name), "anim_presets": design_anims(name)}
 
 
+def t_open_gallery(a):
+    if not a.get("gallery"):
+        gs = CFG.get("galleries", [])
+        if not gs:
+            raise ValueError("tanımlı galeri yok")
+        a["gallery"] = gs[0]["id"]
+    return hub.call("gallery", {"gallery": a["gallery"], "prompt": a.get("prompt")}, timeout=90)
+
+
 def t_rebuild(a):
     name = _design_arg(a)
     st = builds.build(name)
@@ -769,6 +825,10 @@ TOOLS = [
       "easing": {"type": "string", "enum": ["smooth", "linear", "in", "out"]}, "seconds": {"type": "number"},
       "loop": {"type": "string", "enum": ["pingpong", "loop", "once"]},
       "action": {"type": "string", "enum": ["play", "pause", "stop", "seek"]}, "t": {"type": "number"}, "viewport": VP}),
+    ("open_gallery", t_open_gallery,
+     "Show an external set of models side by side (e.g. the Blender-vs-Sculta benchmark): one viewport per column (tool), every agent's model "
+     "labelled with its name, tokens and time. gallery id (default the first), prompt id (e.g. p7_pillow_block).",
+     {"gallery": {"type": "string"}, "prompt": {"type": "string"}}),
     ("rebuild", t_rebuild, "Rebuild a design now and return the Sculta report (the watcher also rebuilds on save).", {"design": DES}),
 ]
 REQUIRED = {"resolve_note": ["id"], "eval_js": ["code"]}
@@ -887,6 +947,17 @@ class H(BaseHTTPRequestHandler):
                 with hub.lock:
                     gs = [g for g in hub.gestures if g["design"] == q["design"]]
                 return self._send(200, {"gestures": gs})
+            if path == "/api/galleries":
+                return self._send(200, {"galleries": [{"id": g["id"], "name": g.get("name", g["id"])} for g in CFG.get("galleries", [])]})
+            if path == "/api/gallery":
+                return self._send(200, gallery_index(q["id"]))
+            if path.startswith("/gal/"):
+                gid, _, rel = path[len("/gal/"):].partition("/")
+                root = Path(gallery_cfg(gid)["root"]).resolve()
+                f = (root / rel).resolve()
+                if root in f.parents and f.is_file() and f.suffix.lower() in (".glb", ".gltf", ".png", ".jpg", ".bin"):
+                    return self._file(f)
+                return self._send(404, {"error": "not found"})
             if path == "/api/params":
                 return self._send(200, {"params": design_params(q["design"]), "anims": design_anims(q["design"])})
             if path == "/api/features":

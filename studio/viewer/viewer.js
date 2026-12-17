@@ -175,7 +175,7 @@ class Viewport {
     this.display = { mode: 'shaded', partColors: false, explode: 0 };
     this.compareRev = null;
 
-    this.selDesign.onchange = () => this.open(this.selDesign.value, '');
+    this.selDesign.onchange = () => { if (this.selDesign.value) this.open(this.selDesign.value, ''); };
     this.selRev.onchange = () => this.open(this.design, this.selRev.value);
     let down = null;
     this.canvas.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; app.setActive(this); app.touch(); });
@@ -224,6 +224,7 @@ class Viewport {
   async open(design, rev = '', { keepCamera } = {}) {
     const changed = design !== this.design;
     if (changed && this.anim) this.stopAnim();
+    if (this.gallery) { this.gallery = null; this.galleryLabels = []; this.selRev.hidden = false; this.tag.textContent = ''; }
     this.design = design; this.rev = rev || ''; this.pending = [];
     if (changed) { this.hidden = new Set(); this.measures = this.measures.filter((m) => m.by === 'agent' && m.design === design); this.highlights = []; this.compareRev = null; }
     app.fillDesigns(this);
@@ -240,14 +241,19 @@ class Viewport {
     let gltf;
     try { gltf = await loader.loadAsync(url); }
     catch (e) { this.showError(this.rev ? `Bu sürüm derlenemedi: ${e.message || e}` : 'Model henüz derlenmedi.'); return; }
+    this.setModel(gltf.scene, { keepCamera });
+  }
+  // install a loaded scene as this viewport's model; ownerOf(mesh) picks the "part" a mesh belongs to
+  setModel(m, { keepCamera = true, ownerOf = null } = {}) {
     if (this.model) { this.world.remove(this.model); disposeTree(this.model); }
-    const m = this.model = gltf.scene;
+    this.model = m;
     const found = []; m.traverse((o) => { if (o.isMesh) found.push(o); });
     found.forEach((o) => {
-      o.material = o.material.clone();
-      o.userData.baseColor = o.material.color.clone();
+      o.material = (Array.isArray(o.material) ? o.material[0] : o.material).clone();
+      o.userData.baseColor = (o.material.color || new THREE.Color(0xcccccc)).clone();
       o.castShadow = true; o.receiveShadow = true;
-      let owner = o; for (let p = o; p && p !== m; p = p.parent) if (p.name) { owner = p; break; }
+      let owner = ownerOf ? ownerOf(o) : null;
+      if (!owner) { owner = o; for (let p = o; p && p !== m; p = p.parent) if (p.name) { owner = p; break; } }
       o.userData.owner = owner; o.userData.part = owner.name || 'model';
       const edges = new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 32), new THREE.LineBasicMaterial({ color: 0x2a3038, transparent: true, opacity: 0.35 }));
       edges.userData.isEdge = true; o.userData.edges = edges; o.add(edges);
@@ -269,6 +275,36 @@ class Viewport {
     if (app.active === this) app.refreshSide();
   }
   meshes() { const r = []; this.model?.traverse((o) => { if (o.isMesh && !o.userData.isCap) r.push(o); }); return r; }
+
+  // ---------------------------------------------------------------- gallery (external GLB sets, e.g. the benchmark)
+  async loadGallery(gal, prompt, tool, items, { keepCamera = false } = {}) {
+    if (this.anim) this.stopAnim();
+    this.gallery = { id: gal, prompt, tool }; this.design = null; this.rev = ''; this.pending = []; this.measures = []; this.highlights = [];
+    this.notes = []; this.strokes = []; this.features = { cylinders: [], planes: [] }; this.build = {}; this.hidden = new Set(); this.compareRev = null;
+    app.fillDesigns(this); this.selRev.hidden = true;
+    this.tag.textContent = tool; this.pill.className = 'pill busy'; this.pill.textContent = `${items.length} model yükleniyor…`; this.showError('');
+    const loaded = await Promise.all(items.map((it) => loader.loadAsync(it.url).then((g) => ({ it, scene: g.scene }), (e) => ({ it, err: String(e.message || e) }))));
+    const root = new THREE.Group(), ok = loaded.filter((x) => x.scene);
+    // normalise each model: centred on x/z, standing on y = 0; lay them out on a grid
+    const boxes = ok.map((x) => new THREE.Box3().setFromObject(x.scene));
+    const span = Math.max(...boxes.map((b) => { const z = b.getSize(new THREE.Vector3()); return Math.max(z.x, z.z); }), 0.01) * 1.35;
+    const cols = Math.ceil(Math.sqrt(ok.length));
+    this.galleryLabels = [];
+    ok.forEach((x, i) => {
+      const b = boxes[i], c = b.getCenter(new THREE.Vector3()), g = new THREE.Group();
+      g.name = x.it.label; x.scene.position.sub(new THREE.Vector3(c.x, b.min.y, c.z)); g.add(x.scene);
+      g.position.set((i % cols - (cols - 1) / 2) * span, 0, Math.floor(i / cols) * span);
+      root.add(g);
+      const top = toS(new THREE.Vector3(g.position.x, b.max.y - b.min.y, g.position.z));
+      const st = x.it.stats || {};
+      this.galleryLabels.push({ point: top, text: x.it.label + (st.out_tokens ? ` · ${(st.out_tokens / 1000).toFixed(1)}k tok · ${Math.round(st.seconds)} s` : '') });
+    });
+    this.setModel(root, { keepCamera, ownerOf: (o) => { for (let p = o; p; p = p.parent) if (p.parent === root) return p; return null; } });
+    const bad = loaded.filter((x) => x.err);
+    this.pill.className = bad.length ? 'pill bad' : 'pill ok'; this.pill.textContent = `🗂 ${ok.length} model` + (bad.length ? ` · ${bad.length} yüklenemedi` : '');
+    if (app.active === this) app.refreshSide();
+    app.pushState();
+  }
   makeGround() {
     if (this.grid) { this.scene.remove(this.grid); this.grid.geometry.dispose(); }
     const s = this.box.getSize(new THREE.Vector3()), c = this.box.getCenter(new THREE.Vector3());
@@ -286,6 +322,7 @@ class Viewport {
     this.sun.shadow.mapSize.set(2048, 2048); this.sun.shadow.bias = -0.0005; this.sun.shadow.normalBias = r * 0.002;
   }
   async refreshStatus() {
+    if (!this.design) return;
     const r = await api(`/api/status?design=${encodeURIComponent(this.design)}`);
     const b = this.build = r.build || {};
     if (b.ok === undefined) { this.pill.className = 'pill busy'; this.pill.textContent = 'derleniyor…'; }
@@ -307,6 +344,7 @@ class Viewport {
     this.features = r.features || { cylinders: [], planes: [] };
   }
   async loadNotes() {
+    if (!this.design) { this.notes = []; return; }
     this.notes = (await api(`/api/notes?design=${encodeURIComponent(this.design)}`)).notes || [];
     this.drawOverlay();
     if (app.active === this) app.refreshSide();
@@ -428,7 +466,7 @@ class Viewport {
     if (p.eye) { const eye = fromS(p.eye); dir = eye.clone().sub(target).normalize(); dist = eye.distanceTo(target); }
     else if (p.view) dir = dirFromS(VIEWS[p.view] || VIEWS.iso).normalize();
     else dir = this.camera.position.clone().sub(this.controls.target).normalize();
-    if (!dist || p.fit) dist = r / Math.sin(fov) * 1.08;
+    if (!dist || p.fit) { const asp = Math.min(1, (this.el.clientWidth || 1) / (this.el.clientHeight || 1)), hf = Math.atan(Math.tan(fov) * asp); dist = r / Math.sin(Math.min(fov, hf)) * 1.05; }
     if (p.zoom) dist /= p.zoom;
     let up = p.up ? dirFromS(p.up) : new THREE.Vector3(0, 1, 0);
     if (!p.up && Math.abs(dir.y) > 0.99) up = dirFromS([0, 1, 0]);
@@ -825,6 +863,7 @@ class Viewport {
     this.drawOverlay();
   }
   async loadGestures() {
+    if (!this.design) { this.strokes = []; return; }
     const r = await api(`/api/gestures?design=${encodeURIComponent(this.design)}`);
     this.strokes = (r.gestures || []).map((g) => ({ ...g, world: g.points }));
     this.drawOverlay(); if (app.active === this) app.refreshSide();
@@ -952,6 +991,7 @@ class Viewport {
       ball(n.point, n.status === 'open' ? 0xe0a100 : 0x1d8a4e);
       lbl(n.point, `${i + 1}. ${n.text.length > 40 ? n.text.slice(0, 38) + '…' : n.text}`, 'note ' + n.status);
     });
+    (this.gallery ? this.galleryLabels || [] : []).forEach((g) => lbl(g.point, g.text, 'gal'));
     this.measures.forEach((m) => draw(m, COLORS[m.by] ?? COLORS.user, m.by));
     this.highlights.forEach((m) => draw(m, COLORS.hl, 'hl'));
     const ink = (ptsS, color) => {
@@ -1098,7 +1138,7 @@ class Viewport {
     if (p.eye) { const eye = fromS(p.eye); dir = eye.clone().sub(target).normalize(); dist = eye.distanceTo(target); }
     else if (p.view) dir = dirFromS(VIEWS[p.view] || VIEWS.iso).normalize();
     else dir = this.camera.position.clone().sub(this.controls.target).normalize();
-    if (!dist || p.fit) dist = r / Math.sin(fov) * 1.08;
+    if (!dist || p.fit) { const asp = Math.min(1, (this.el.clientWidth || 1) / (this.el.clientHeight || 1)), hf = Math.atan(Math.tan(fov) * asp); dist = r / Math.sin(Math.min(fov, hf)) * 1.05; }
     if (p.zoom) dist /= p.zoom;
     let up = p.up ? dirFromS(p.up) : new THREE.Vector3(0, 1, 0);
     if (!p.up && Math.abs(dir.y) > 0.99) up = dirFromS([0, 1, 0]);
@@ -1137,7 +1177,7 @@ class Viewport {
   }
   title() { return `${this.design}${this.rev ? ' @ ' + this.rev.slice(0, 7) : ''}${this.tag.textContent ? ' · ' + this.tag.textContent : ''}`; }
   summary() {
-    return { index: this.idx, design: this.design, rev: this.rev || null, label: this.tag.textContent || null, camera: this.camState(),
+    return { index: this.idx, design: this.design, gallery: this.gallery || null, rev: this.rev || null, label: this.tag.textContent || null, camera: this.camState(),
       section: this.section, display: this.display, compare: this.compareRev, hidden_parts: [...this.hidden],
       parts: (this.parts || []).map((p) => p.name), measures: this.measures, animation: this.animState(),
       model_bbox_mm: this.box.isEmpty() ? null : [toS(this.box.min), toS(this.box.max)].map((p) => p.map((x) => +x.toFixed(2))) };
@@ -1187,7 +1227,10 @@ const app = {
   // ---- toolbar & side panel
   fillDesigns(v) {
     const opts = this.designs.map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.open_notes ? ` (${d.open_notes} not)` : ''}</option>`).join('');
-    (v ? [v] : this.viewports).forEach((x) => { x.selDesign.innerHTML = opts; if (x.design) x.selDesign.value = x.design; });
+    (v ? [v] : this.viewports).forEach((x) => {
+      x.selDesign.innerHTML = (x.gallery ? `<option value="">🗂 ${esc(x.gallery.prompt)}</option>` : '') + opts;
+      x.selDesign.value = x.gallery ? '' : x.design || '';
+    });
   },
   fillCompare() {
     const v = this.active, s = $('#compare'); if (!v) return;
@@ -1289,6 +1332,29 @@ const app = {
     document.querySelectorAll('#parts .part').forEach((row) => { const on = names.has(row.dataset.part); row.classList.toggle('sel', on); if (on && !first) first = row; });
     first?.scrollIntoView({ block: 'nearest' });
   },
+  async openGallery(id, prompt) {
+    const g = this.gal = this.galCache?.id === id ? this.galCache : (this.galCache = { id, ...(await api(`/api/gallery?id=${encodeURIComponent(id)}`)) });
+    if (!g.prompts) throw new Error(g.error || 'galeri okunamadı');
+    prompt = prompt || g.prompts[0].id;
+    const P = g.prompts.find((x) => x.id === prompt); if (!P) throw new Error(`galeride yok: ${prompt}`);
+    const tools = g.tools;
+    const first = !this.viewports.some((v) => v.gallery);
+    if (this.layout !== tools.length) await this.setLayout(Math.min(4, tools.length));
+    this.sync = true; $('#sync').classList.add('on');
+    for (let i = 0; i < Math.min(4, tools.length); i++) {
+      const items = P.items.filter((x) => x.tool === tools[i]);
+      await this.viewports[i].loadGallery(id, prompt, tools[i], items, { keepCamera: !first && i > 0 });
+    }
+    this.viewports[0].setView({ view: 'iso', fit: true }); this.syncFrom(this.viewports[0]);
+    const bar = $('#galBar'); bar.hidden = false;
+    const idx = g.prompts.indexOf(P);
+    bar.innerHTML = `<button id="galPrev" title="Önceki">◀</button><b title="${esc(P.text || '')}">${esc(P.title)}</b><span class="muted">${idx + 1}/${g.prompts.length} · ${esc(g.name)}</span><button id="galNext" title="Sonraki">▶</button><button id="galClose" title="Galeriyi kapat">✕</button>` +
+      (P.text ? `<div class="galtext" title="${esc(P.text)}">${esc(P.text.length > 110 ? P.text.slice(0, 108) + '…' : P.text)}</div>` : '');
+    $('#galPrev').onclick = () => this.openGallery(id, g.prompts[(idx - 1 + g.prompts.length) % g.prompts.length].id);
+    $('#galNext').onclick = () => this.openGallery(id, g.prompts[(idx + 1) % g.prompts.length].id);
+    $('#galClose').onclick = async () => { bar.hidden = true; await this.setLayout(1); await this.viewports[0].open(this.designs[0]?.name); };
+    return { gallery: id, prompt, tools, models: P.items.length };
+  },
   setMode(m) {
     this.mode = m; this.viewports.forEach((v) => { v.pending = []; v.drawOverlay(); });
     document.querySelectorAll('#modes button[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
@@ -1387,6 +1453,16 @@ function sectionFromUI() {
 $('#secAxis').onchange = sectionFromUI; $('#secOff').oninput = sectionFromUI;
 $('#secFlip').onclick = () => { app.active.section.flip = !app.active.section.flip; sectionFromUI(); };
 $('#compare').onchange = (e) => app.active.setCompare(e.target.value);
+$('#galBtn').onclick = async () => {
+  const pop = $('#galPop'); if (!pop.hidden) { pop.hidden = true; return; }
+  const r = await api('/api/galleries'), gs = r.galleries || [];
+  if (!gs.length) { pop.innerHTML = '<div class="muted">Tanımlı galeri yok (studio/config.local.json → "galleries").</div>'; pop.hidden = false; return; }
+  const g = await api(`/api/gallery?id=${encodeURIComponent(gs[0].id)}`);
+  pop.innerHTML = `<div class="row"><b>Galeri</b> <select id="gpSel">${gs.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select></div>` +
+    `<div class="glist">${(g.prompts || []).map((p) => `<button data-p="${esc(p.id)}" title="${esc(p.text || '')}">${esc(p.title)} <span class="muted">${p.items.length}</span></button>`).join('')}</div>`;
+  pop.hidden = false;
+  pop.querySelectorAll('.glist button').forEach((b) => (b.onclick = async () => { pop.hidden = true; try { await app.openGallery($('#gpSel').value, b.dataset.p); } catch (e) { app.active.showError(String(e.message || e)); } }));
+};
 $('#animBtn').onclick = async () => {
   const pop = $('#animPop'), v = app.active;
   if (!pop.hidden) { pop.hidden = true; return; }
@@ -1503,6 +1579,7 @@ const COMMANDS = {
   clear_annotations: (p) => { const v = app.vp(p); v.measures = v.measures.filter((m) => m.by !== 'agent' && !(p.all)); v.highlights = []; v.drawOverlay(); app.refreshSide(); app.pushState(); return { ok: true }; },
   panel: (p) => app.showPanel(p),
   anim: (p) => app.vp(p).animCommand(p),
+  gallery: (p) => app.openGallery(p.gallery, p.prompt),
   close_panel: (p) => { (p.id ? [document.getElementById('panel-' + p.id)] : [...document.querySelectorAll('.panel')]).forEach((c) => c?.remove()); return { ok: true }; },
   eval: async (p) => { const r = await new AsyncFunction('app', 'THREE', 'vp', 'helpers', p.code)(app, THREE, app.active, { toS, fromS, dirS, dirFromS }); return r === undefined ? null : JSON.parse(JSON.stringify(r)); },
 };
@@ -1552,7 +1629,11 @@ function connect() {
   const v = app.addViewport(); app.setActive(v); app.setMode('look');
   connect();
   const r = await refreshDesigns();
-  const want = new URLSearchParams(location.search).get('design') || r.current || r.designs[0]?.name;
-  if (want) await v.open(want); else v.showError('designs/ klasöründe .sculta dosyası yok.');
+  const names = (r.designs || []).map((d) => d.name);
+  let want = new URLSearchParams(location.search).get('design') || r.current;
+  if (!names.includes(want)) want = names[0];   // a stale ?design= or server choice must not leave the page stuck
+  const qs = new URLSearchParams(location.search);
+  if (qs.get('gallery')) { try { await app.openGallery(qs.get('gallery'), qs.get('prompt')); } catch (e) { v.showError(String(e.message || e)); } }
+  else if (want) await v.open(want); else v.showError('designs/ klasöründe .sculta dosyası yok.');
   app.touch();
 })();

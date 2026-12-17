@@ -41,6 +41,7 @@ Sadece Python 3 standart kütüphanesi ve Sculta gerekir. three.js tarayıcıda 
 | Kesit | X/Y/Z düzlemi, kaydırıcı ile konum, ⇄ ile yön; kesilen yüzler kırmızı dolu |
 | Sürümler | her görünümde git geçmişinden herhangi bir sürüm; **Karşılaştır** başka bir sürümü turuncu hayalet olarak bindirir |
 | Ajan kartları | ajan görüntüleyicinin üstüne tablo/resim/düğmeli kart açabilir; düğmeye basınca ajana iletilir |
+| 🗂 Galeri | dış model setlerini yan yana açar, ör. benchmark: her istem için solda Blender, sağda Sculta, her ajanın modeli adı, token ve süresiyle etiketli; ◀ ▶ ile istemler arasında gez. Doğrudan bağlantı: `/?gallery=bench&prompt=p7_pillow_block`. Galeriler `studio/config.local.json` → `"galleries"` içinde tanımlanır (kök klasör, glob, yol alanları, etiketler, istem metni, istatistik CSV'si). |
 | 📷 | o anki düzenin ekran görüntüsünü indirir |
 
 Tüm koordinatlar **mm, Sculta çerçevesi (Z yukarı)**; "Ön" görünüm +Y yönüne bakar.

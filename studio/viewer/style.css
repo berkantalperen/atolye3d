@@ -92,3 +92,11 @@ dialog menu { display:flex; justify-content:flex-end; gap:6px; margin:0; padding
 #parts .part.sel .nm { font-weight:600; color:#c25e00; }
 #toast { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:rgba(138,63,252,.92); color:#fff; padding:5px 14px; border-radius:16px; font-size:13px; opacity:0; transition:opacity .25s; pointer-events:none; z-index:20; }
 #toast.on { opacity:1; }
+#galPop { position:absolute; top:8px; right:12px; z-index:6; background:#fff; border:1px solid var(--line); border-radius:8px; box-shadow:0 6px 22px rgba(0,0,0,.14); padding:10px 12px; width:420px; }
+#galPop .row { display:flex; gap:6px; align-items:center; margin-bottom:6px; }
+#galPop .glist { display:flex; flex-direction:column; gap:4px; max-height:60vh; overflow:auto; }
+#galPop .glist button { text-align:left; }
+#galBar { position:absolute; left:50%; top:10px; transform:translateX(-50%); z-index:5; background:rgba(255,255,255,.96); border:1px solid var(--line); border-radius:8px; padding:5px 10px; box-shadow:0 4px 14px rgba(0,0,0,.12); display:flex; flex-wrap:wrap; gap:8px; align-items:center; max-width:70%; }
+#galBar[hidden] { display:none; }
+#galBar .galtext { flex-basis:100%; font-size:12px; color:var(--muted); }
+.lbl.gal { border-color:#1d232a; color:#1d232a; font-weight:600; }
