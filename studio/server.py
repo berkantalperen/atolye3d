@@ -401,15 +401,17 @@ def history(did: str, limit=50) -> list[dict]:
     d = ws.resolve(did)
     if d.kind != "sculta" or not ws.git_top(d.src.parent):
         return []
-    out = git("log", "--follow", f"-n{limit}", "--name-only", "--format=%x1e%H%x1f%h%x1f%ad%x1f%s",
+    out = git("log", "--follow", f"-n{limit}", "--name-status", "--format=%x1e%H%x1f%h%x1f%ad%x1f%s",
               "--date=format:%Y-%m-%d %H:%M", "--", d.src.name, cwd=d.src.parent)
     rows = []
     for rec in out.split("\x1e")[1:]:
         head, _, rest = rec.partition("\n")
         parts = head.split("\x1f")
-        names = [x for x in rest.strip().splitlines() if x.strip()]
-        if len(parts) == 4:
-            rows.append({"sha": parts[0], "short": parts[1], "date": parts[2], "subject": parts[3], "path": names[-1] if names else None})
+        st = [x for x in rest.strip().splitlines() if x.strip()]
+        fields = st[-1].split("\t") if st else []
+        if len(parts) != 4 or (fields and fields[0] == "R100"):   # a pure move of the file is not a revision of the design
+            continue
+        rows.append({"sha": parts[0], "short": parts[1], "date": parts[2], "subject": parts[3], "path": fields[-1] if fields else None})
     return rows
 
 
@@ -1056,7 +1058,11 @@ def t_present(a):
         webbrowser.open(URL + "?scene=" + quote(r["key"]))
     else:
         hub.broadcast({"type": "scene", "key": r["key"], "show": a.get("show", True)})
-    return {**r, "info": "Sahne ekranda. Düğme ya da kaydırıcı koyduysan wait_for_user ile kullanıcıyı bekle."}
+    problems = [f"blocks[{i}]: {b['error']}" for i, b in enumerate(scene_for_viewer(r["key"])["blocks"]) if isinstance(b, dict) and b.get("error")]
+    if problems:
+        r["problems"] = problems
+    return {**r, "info": "Sahne ekranda. Düğme ya da kaydırıcı koyduysan wait_for_user ile kullanıcıyı bekle."
+            + (" 'problems' içindeki bloklar çizilemedi; düzeltip aynı id ile yeniden gönder." if problems else "")}
 
 
 def t_list_scenes(a):
