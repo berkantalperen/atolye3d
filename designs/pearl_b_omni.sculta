@@ -1,20 +1,25 @@
 units("mm")
-# Pearl B | positive open command 0..90, spin in body X degrees
+# @anim open_deg 0 90 2.5s ease-in-out
+# @anim spin_deg 0 360 6s linear
+# Pearl B | shelf or drawer, degrees in the body frame
 open_deg = 0
 spin_deg = 0
 drawer = 0
-edge = 150
-corner = 10
+edge = 200
+corner = 12
 wall = 4
-window = 104
-pearl = 110
+window = 130
+pearl = 160
 skin = 3
-mouth = 72
-depth = 38
+mouth = 94
+lip = 4
+recess = 2
+gap = 1.5
+depth = 44
 case_d = 42
 case_h = 12
 wheel_d = 28
-latitude = 47
+latitude = 49
 cant = 20
 _R = pearl/2
 _I = _R-skin
@@ -22,7 +27,9 @@ _M = mouth/2
 _H = edge/2
 _B = _H-wall
 _deg = pi/180
-def _body(m) = m | rot(-90*drawer,0,0)
+_offset = _H-_R-recess
+# Local origin is the ball centre. Install translation follows both rotations.
+def _body(m) = m | move(0,-_offset,0) | rot(-90*drawer,0,0)
 def _load(m) = _body(m | rot(90,0,0) | rot(0,0,90) | rot(spin_deg,0,0) | rot(0,0,-open_deg))
 def _black(m) = m | mat("Basalt",color=(0.065,0.071,0.082),roughness=0.68) | smooth(32)
 def _gold(m) = m | mat("Champagne",color=(0.83,0.65,0.41),metallic=0.75,roughness=0.29) | smooth()
@@ -30,36 +37,51 @@ def _steel(m) = m | mat("Satin",color=(0.52,0.56,0.61),metallic=0.72,roughness=0
 def _soft(m) = m | mat("Suede",color=(0.53,0.42,0.33),roughness=0.94) | smooth()
 def _ring(ro,ri,h) = cyl(ro,h,segs=128) | cut(cyl(ri,h+2,segs=128))
 # Rear service hatch seats against a continuous ledge.
-_outer = box(edge,edge,edge) | bevel(all,corner,segs=8)
-_inner = box(2*_B,2*_B,2*_B) | bevel(all,corner-wall,segs=8)
+_outer = box(edge,edge,edge) | bevel(all,corner,segs=12) | move(0,_offset,0)
+_inner = box(2*_B,2*_B,2*_B) | bevel(all,corner-wall,segs=10) | move(0,_offset,0)
 def _panel(w,h) = box(w,w,h) | bevel(vertical,7,segs=8) | rot(90,0,0)
-_port = revolve([(0,65),(window/2,65),(window/2,74),(window/2+2,76),(window/2+2,79),(0,79)],segs=128) | rot(90,0,0)
-kup = _black(_body(_outer | cut(_inner) | cut(_port) | cut(_panel(127,12) | move(0,73,0)) | cut(_panel(132,6) | move(0,75,0))))
-arka = _black(_body(_panel(131.4,2.8) | move(0,73.4,0)))
-# Deep sight stop masks the side opening (closed lip begins at x=41.58).
-_sight = revolve([(52,71),(54,71),(54,69),(42,42),(40,42),(40,43),(51.5,70),(52,71)],segs=128) | rot(90,0,0)
-golge = _black(_body(_sight))
-# Revolved shell with rolled inner edge. No diametral joint.
-def _arc(r,a) = [(r*sin(a+(pi-a)*j/96),r*cos(a+(pi-a)*j/96)) for j in range(96)] + [(0,-r)]
-def _return(r,a) = [(0,-r)] + [(r*sin(pi-(pi-a)*(j+1)/96),r*cos(pi-(pi-a)*(j+1)/96)) for j in range(96)]
-_shell = revolve(_arc(_R,asin((_M+0.45)/_R)) + _return(_I,asin(_M/_I)) + [(_M,40.7),(_M+0.12,41.05),(_M+0.45,sqrt(_R*_R-(_M+0.45)*(_M+0.45)))],segs=128)
-inci = _load(_shell) | mat("Porcelain",color=(0.965,0.952,0.91),roughness=0.26,metallic=0.08) | smooth()
-_floor = sqrt(_R*_R-_M*_M)-depth
-_cup = revolve([(0,_floor-2),(36.8,_floor-2),(37.6,_floor-1),(37.6,35.8),(36,37.4),(36,40.4),(35.4,40.8),(34.5,40.2),(34.5,_floor+2),(33,_floor),(0,_floor)],segs=128)
-# Resilient side cheeks retain the removable pad as gravity changes.
-_cheeks = union([box(5,24,16,at=(s*20.5,0,10.9)) | bevel(all,2,segs=5) for s in [-1,1]])
+_face = _R+recess
+_rear = _H+_offset
+_w = window/2
+_port = cyl(_w+3,12,axis=y,segs=128,at=(0,-_face,0))
+kup = _black(_body(_outer | cut(_inner) | cut(_port) | cut(_panel(174,12) | move(0,_rear,0)) | cut(_panel(180,6) | move(0,_rear,0))))
+arka = _black(_body(_panel(179.4,2.8) | move(0,_rear-1.6,0)))
+# Bright cylindrical reveal. Compensate the polygon chord at the bore.
+_tip = sqrt((_R+gap+0.002)*(_R+gap+0.002)-(_w*cos(pi/128))*(_w*cos(pi/128)))
+_round = [(_w+1-cos(j*pi/24),_face-0.8+sin(j*pi/24)) for j in range(13)]
+_trim = revolve([(_w,_tip)]+_round+[(_w+2.6,_face+0.2),(_w+3,_face-0.2),(_w+3,_tip),(_w,_tip)],segs=128) | rot(90,0,0)
+cerceve = _gold(_body(_trim))
+# Ivory return behind the side-facing mouth blocks oblique views of the drives.
+_shade = revolve([(84,-52),(86,-52),(86,52),(84,52),(84,-52)],segs=144) | intersect(box(100,140,110,at=(50,30,0)))
+_tabs = [box(12,16,4,at=(90,0,z)) for z in [-46,46]]
+siper = _body(_shade | add(_tabs)) | mat("Ivory",color=(0.97,0.95,0.91),roughness=0.62) | smooth()
+# Outer tangent at polar angle A. A circular roll ends tangent to the throat.
+_A = asin((_M+lip)/(_R-lip))
+_Z = (_R-lip)*cos(_A)
+def _arc(r,a) = [(r*sin(a+(pi-a)*j/120),r*cos(a+(pi-a)*j/120)) for j in range(120)] + [(0,-r)]
+def _return(r,a) = [(0,-r)] + [(r*sin(pi-(pi-a)*(j+1)/120),r*cos(pi-(pi-a)*(j+1)/120)) for j in range(120)]
+_rollin = [(_M+lip+lip*sin(_A-(_A+pi/2)*j/24),_Z+lip*cos(_A-(_A+pi/2)*j/24)) for j in range(24,0,-1)]
+_shell = revolve(_arc(_R,_A)+_return(_I,asin((_M+5)/_I))+[(_M+2,_Z-2),(_M,_Z-2)]+_rollin+[(_R*sin(_A),_R*cos(_A))],segs=160)
+inci = _load(_shell) | mat("Porcelain",color=(0.965,0.952,0.91),roughness=0.24,metallic=0.08) | smooth()
+_floor = _Z-depth
+# Continuous suede return into a radiused seat. Pad and strap retain original size.
+_bowl = [(_M-10+8*cos(j*pi/32),_floor+8-8*sin(j*pi/32)) for j in range(17)]
+_cup = revolve([(0,_floor-2),(_M-3,_floor-2),(_M+2,_floor+3),(_M+2,_Z-2),(_M,_Z-2),(_M-1,_Z-2.3),(_M-2,_Z-3.5)]+_bowl+[(0,_floor)],segs=144)
+_lift = _floor-3.8
+def _padload(m) = _load(m | move(0,0,_lift))
+_cheeks = union([box(6,24,18,at=(s*21,0,_floor+8)) | bevel(all,2.5,segs=6) for s in [-1,1]])
 astar = _soft(_load(_cup | add(_cheeks)))
-_pad = box(36,50,29.4) | bevel(all,9,segs=8) | move(0,0,20.3)
-yastik = _soft(_load(_pad))
+_pad = box(36,50,30) | bevel(all,9,segs=8) | move(0,0,20.3)
+yastik = _padload(_pad) | mat("Saddle",color=(0.32,0.205,0.14),roughness=0.86) | smooth()
 _band = box(33,53,19) | bevel(vertical,10.5,segs=8) | rot(0,90,0) | cut(box(30,50,23) | bevel(vertical,9,segs=8) | rot(0,90,0)) | cut(box(26,34,12,at=(0,0,15))) | move(0,0,20.3)
-kayis = _load(_band) | mat("Espresso",color=(0.19,0.105,0.073),roughness=0.72) | smooth()
 _case = cyl(case_d/2,case_h,segs=120) | bevel(all,0.45,segs=4) | cut(cyl(18.7,5,segs=120,at=(0,0,6))) | add([box(2.6,8,4,at=(x*11,y*19, -3)) for (x,y) in [(1,1),(-1,1),(1,-1),(-1,-1)]]) | add(cyl(2.6,3,axis=x,at=(22,0,0)))
-saat = _gold(_load(_case | move(0,0,41)))
-kadran = _load(cyl(18.65,0.6,segs=120,at=(0,0,44.8))) | mat("Ink",color=(0.035,0.105,0.13),roughness=0.36) | smooth()
-_marks = [box(0.85,2.6,0.34,at=(0,16,45.27)) | rot(0,0,i*30) for i in range(12)]
-indeks = _gold(_load(union(_marks)))
-_hands = box(1.45,11,0.36,at=(0,5,45.68)) | rot(0,0,55) | add(box(0.86,15,0.36,at=(0,7,46.12)) | rot(0,0,-60)) | add(cyl(1.22,1.4,at=(0,0,45.8)))
-ibre = _gold(_load(_hands))
+kayis = _padload(_band | cut(_pad) | cut(_case | move(0,0,41.3))) | mat("Espresso",color=(0.19,0.105,0.073),roughness=0.72) | smooth()
+saat = _gold(_padload(_case | move(0,0,41.3)))
+kadran = _padload(cyl(18.65,0.6,segs=120,at=(0,0,45.1))) | mat("Ink",color=(0.035,0.105,0.13),roughness=0.36) | smooth()
+_marks = [box(0.85,2.6,0.34,at=(0,16,45.57)) | rot(0,0,i*30) for i in range(12)]
+indeks = _gold(_padload(union(_marks)))
+_hands = box(1.45,11,0.36,at=(0,5,45.98)) | rot(0,0,55) | add(box(0.86,15,0.36,at=(0,7,46.42)) | rot(0,0,-60)) | add(cyl(1.22,1.4,at=(0,0,46.1)))
+ibre = _gold(_padload(_hands))
 # Three canted drives. Wheel-local +Z points at centre, +Y is output shaft.
 # w_i = (omega x r_i) dot t_i, divide tread speed by wheel radius.
 # With t_i = shaft_i x inward, integrated phase is -R/r times
@@ -77,44 +99,52 @@ _angles = [90,210,330]
 def _three(m) = _body(union([_seat(m,a) for a in _angles]))
 def _turn(m) = _body(union([_seat(m | rot(0,_phase(a),0),a) for a in _angles]))
 # Tapered rim barrels run on tangent pins captured between radial ears.
-_barrel = revolve([(0,-2.54),(1.95,-2.54),(2.28,-2.35),(2.74,-1.4),(2.8,0),(2.74,1.4),(2.28,2.35),(1.95,2.54),(0,2.54)],segs=24) | rot(0,90,0) | move(0,0,_wr-2.8)
+_barrel = revolve([(0,-2.8),(2.36,-2.8),(2.53,-2.68),(2.66,-1.95),(2.764,-1),(2.8,0),(2.764,1),(2.66,1.95),(2.53,2.68),(2.36,2.8),(0,2.8)],segs=24) | rot(0,90,0) | move(0,0,_wr-2.8)
 _sleeve = _barrel | cut(cyl(0.56,8,axis=x,at=(0,0,11.2)))
 _roll = union([_sleeve | rot(0,j*36,0) for j in range(10)])
 _pins = union([cyl(0.52,7.32,axis=x,at=(0,0,11.2)) | rot(0,j*36,0) for j in range(10)])
 roller_milleri = _steel(_turn(_pins))
 makaralar = _black(_turn(_roll))
 _hub = cyl(7.8,5.6,axis=y,segs=60) | add(cyl(4,9,axis=y)) | add([box(0.6,2.8,5.3,at=(0,0,9.32)) | rot(0,18+36*j,0) for j in range(10)]) | cut(cyl(1.5,12,axis=y)) | cut([cyl(1.22,9,axis=y,at=(5.7*sin(j*pi/3),0,5.7*cos(j*pi/3))) for j in range(6)])
-gobek = _gold(_turn(_hub))
+gobek = _gold(_turn(_hub | cut([cyl(0.525,7.36,axis=x,at=(0,0,11.2)) | rot(0,j*36,0) for j in range(10)])))
 mil = _steel(_turn(cyl(1.5,17,axis=y,at=(0,4,0))))
 yatak = _steel(_three(_ring(5,1.52,4) | rot(90,0,0) | move(0,9,0)))
-_fork = box(15,4,36,at=(0,9,-11)) | cut(cyl(5,8,axis=y,at=(0,9,0)))
+_fork = box(15,4,46,at=(0,9,-16)) | cut(cyl(5.06,8,segs=64,axis=y,at=(0,9,0)))
 tasiyici = _steel(_body(union([_seat(_fork,a) for a in _angles]) | intersect(_inner)))
 motor = _black(_three(cyl(6,16,axis=y,segs=48,at=(0,28,0)) | add(cyl(4,2,axis=y,at=(0,36.8,0)))))
-reduktor = _steel(_three(cyl(6.3,9,axis=y,segs=48,at=(0,15.5,0))))
+reduktor = _steel(_three(cyl(6.3,9,axis=y,segs=48,at=(0,15.5,0)) | cut(cyl(1.55,4,axis=y,at=(0,11,0)))))
 # Captive ball sockets on inclined front posts and spring-loaded crown.
-def _balls(m) = _body(union([m,m | rot(34,0,0),m | rot(146,0,0)]))
-bilye = _steel(_balls(sphere(4,segs=40,at=(0,0,59))))
-_socket = cyl(6,6,segs=48,at=(0,0,61)) | cut(sphere(4.1,segs=40,at=(0,0,59)))
+def _balls(m) = _body(union([m,m | rot(22,0,0),m | rot(158,0,0)]))
+bilye = _steel(_balls(sphere(4,segs=40,at=(0,0,_R+4))))
+_socket = cyl(6,6,segs=48,at=(0,0,_R+6)) | cut(sphere(4.1,segs=40,at=(0,0,_R+4)))
 yuva = _black(_balls(_socket))
-_posts = union([cyl(5.5,29,at=(0,0,78.5)) | rot(a,0,0) for a in [34,146]]) | intersect(box(142,142,142))
-destek = _steel(_body(_posts | add(cyl(6.5,2,at=(0,0,70))) | add(cyl(2.4,5.2,at=(0,0,66.5)))))
-yay = _gold(_body(tube([(4.5*cos(j*pi/12),4.5*sin(j*pi/12),64.43+j*4.14/96) for j in range(97)],r=0.44)))
+_posts = union([cyl(5.5,25,at=(0,0,_R+21.5)) | rot(a,0,0) for a in [22,158]]) | intersect(_inner)
+destek = _steel(_body(_posts | add(cyl(6.5,2,at=(0,0,_B-1))) | add(cyl(2.4,5,at=(0,0,_R+11.5)))))
+yay = _gold(_body(tube([(4.5*cos(j*pi/12),4.5*sin(j*pi/12),_R+9.44+j*4.12/96) for j in range(97)],r=0.44)))
 # Electronics on side wall, clear of removable rear cover.
-pcb = _body(box(1.6,40,27,at=(-68,40,30))) | mat("FR4",color=(0.04,0.23,0.19))
-imu = _black(_body(box(2,5,5,at=(-66.2,29,30)) | add(box(3,12,12,at=(-65.7,46,30)))))
-pimler = _steel(_body(union([cyl(2,2.2,axis=x,at=(-69.9,u,v)) for (u,v) in [(23,20),(23,40),(57,20),(57,40)]])))
+pcb = _body(box(1.6,40,27,at=(-93,40,30))) | mat("FR4",color=(0.04,0.23,0.19))
+imu = _black(_body(box(2,5,5,at=(-91.2,29,30)) | add(box(3,12,12,at=(-90.7,46,30)))))
+pimler = _steel(_body(union([cyl(2,2.2,axis=x,at=(-94.9,u,v)) for (u,v) in [(23,20),(23,40),(57,20),(57,40)]])))
 
-# Sculta clearance(a,b), mm | nominal rigid geometry, no gravity deflection
-# Shelf closed spin 0/90/180/270, shelf open 90 spin 0, drawer closed spin 0.
-# Minimum per pose, pearl to nearest non-contact wheel hardware (pin):
-# 2.2833 / 1.7305 / 1.7281 / 1.7306 / 1.8393 / 2.2833.
-# Across these poses: pearl to case >=16, rear >=17, sight stop >=2.992,
-# socket >=3.135, post >=8.902, bracket >=7.397, hub >=2.031,
-# gearhead >=8.660, motor >=11.100, board >=17.032.
-# Barrels to case >=6.838, fork >=4.200, stop >=18.337, bearing >=6.558.
-# Hub to fork >=2.683. Rolling contacts and journal fits excluded from 1.5.
-# Nominal ball-transfer gap <=0.005 and nearest tread gap <=0.060.
-# 47 deg keeps all tracks outside the 41.6 deg mouth cone during opening.
-# Section at X=0 inspected. Tread compliance, passive roller spin about
-# symmetric pins and spring stroke are not simulated. Verify preload on rig.
-
+# Sculta eval --scene, 27 watertight parts, 42 clearance() pairs per pose (mm).
+# open  spin drawer  clearance(inci,cerceve)  clearance(inci,roller_milleri)
+#  0      0    0             1.5021                     2.2951
+# 22.5    0    0             1.5042                     1.9620
+# 45      0    0             1.5031                     1.7499
+# 67.5    0    0             1.5032                     1.7457
+# 90      0    0             1.5209                     1.9473
+#  0     90    0             1.5021                     1.7407
+#  0    180    0             1.5021                     1.9716
+#  0    270    0             1.5021                     1.7435
+#  0      0    1             1.5021                     2.2951
+# Local X and Z intersect at (0,0,0) before translation to (0,-18,0)
+# or drawer (0,0,18). Rim chord radius from that centre is 81.502.
+# Facets account for the variation above. The mouth recedes inside R80.
+# Other minima: shell to cube 16, rear 35, shield 3.9747, sockets 3.0943,
+# fork 7.2817, hub 2.0373, gearhead 8.3890, electronics 15.7798.
+# Wheel group to non-mating supports >=2.5. Liner and watch to rim >8.32.
+# Rolling interfaces and journal fits excluded from running clearance.
+# Ball gap 0.0036, nearest tread gap <=0.0608. 49 deg drive latitude
+# clears the 42.15 deg lip cone. Passive barrel roll about symmetric pins,
+# spring preload, slip and tread deformation require physical validation.
+# Front and iso renders inspected at 0, 45 and 90 degrees.
