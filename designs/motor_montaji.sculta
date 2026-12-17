@@ -8,17 +8,22 @@ H = 62
 zc = 36
 tr = 8
 xr = 23
+hr = 50        # kaburga üst ucu (z)
+yr = -10       # kaburga ön ucu (y)
 dm = 9
 xm = 34
 mb = 42.3      # motor gövdesi kenarı
 ml = 40        # motor gövde boyu
 # --- taban plakası
-plaka = box(140, 90, 8, at=(0, -5, -4)) | cut([cyl(3.4, 12, segs=40, at=(sx*xm, yy, -4)) for (sx, yy) in [(-1,-15),(1,-15),(-1,5),(1,5)]])
+def _corner(x, y, r, a) = [(x + r*cos(a + i*pi/16), y + r*sin(a + i*pi/16)) for i in range(9)]
+_pl = _corner(62, 32, 8, 0) + _corner(-62, 32, 8, pi/2) + _corner(-62, -42, 8, pi) + _corner(62, -42, 8, 3*pi/2)
+plaka = extrude2d(_pl, -8, 0) | cut([cyl(3.4, 12, segs=40, at=(sx*xm, yy, -4)) for (sx, yy) in [(-1,-15),(1,-15),(-1,5),(1,5)]])
+    | cut([cyl(3.3, 12, segs=40, at=(sx*60, yy, -4)) for (sx, yy) in [(-1,-40),(1,-40),(-1,30),(1,30)]])
     | mat("Eloksal", color=(0.20,0.24,0.30), metallic=0.5, roughness=0.5)
 # --- braket
 _base = box(L, W, t, at=(0, 0, t/2))
 _wall = box(60, t, H, at=(0, W/2 - t/2, H/2))
-_rib = extrude2d([(-t, W/2 - t), (-t, -10), (-50, W/2 - t)], -tr/2, tr/2) | rot(0, 90, 0)
+_rib = extrude2d([(-t, W/2 - t), (-t, yr), (-hr, W/2 - t)], -tr/2, tr/2) | rot(0, 90, 0)
 _pilot = cyl(11, 3*t, segs=96, axis=y, at=(0, W/2 - t/2, zc))
 _m3h = [cyl(1.7, 3*t, segs=32, axis=y, at=(sx*15.5, W/2 - t/2, zc + sz*15.5)) for (sx, sz) in [(-1,-1),(1,-1),(-1,1),(1,1)]]
 _mh = [cyl(dm/2, 3*t, segs=48, at=(sx*xm, yy, t/2)) for (sx, yy) in [(-1,-15),(1,-15),(-1,5),(1,5)]]
