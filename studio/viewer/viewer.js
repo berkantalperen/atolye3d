@@ -1030,12 +1030,13 @@ class Viewport {
     const a = this.anim; if (!a) return;
     if (a.playing) {
       const now = performance.now(), dt = Math.min(0.1, Math.max(0, (now - a.last) / 1000)); a.last = now;  // hidden tab: no jump
-      a.pos += a.dir * dt / a.seconds;
       if (a.loop === 'pingpong') {
-        // fold onto [0,1] whatever the overshoot; direction follows the half of the period we are in
-        const p = ((a.pos % 2) + 2) % 2; a.dir = p > 1 ? -1 : 1; a.pos = p > 1 ? 2 - p : p;
-      } else if (a.loop === 'loop') a.pos = ((a.pos % 1) + 1) % 1;
-      else if (a.pos >= 1 || a.pos <= 0) { a.pos = Math.max(0, Math.min(1, a.pos)); a.playing = false; this.syncAnimBar(); }
+        // phase runs 0..2 (out and back); fold onto [0,1] whatever the overshoot
+        if (a.phase === undefined || Math.abs((a.phase > 1 ? 2 - a.phase : a.phase) - a.pos) > 1e-6) a.phase = a.dir < 0 ? 2 - a.pos : a.pos;
+        a.phase = (((a.phase + dt / a.seconds) % 2) + 2) % 2;
+        a.dir = a.phase > 1 ? -1 : 1; a.pos = a.phase > 1 ? 2 - a.phase : a.phase;
+      } else if (a.loop === 'loop') { a.pos = (((a.pos + dt / a.seconds) % 1) + 1) % 1; a.dir = 1; }
+      else { a.pos += dt / a.seconds; if (a.pos >= 1) { a.pos = 1; a.playing = false; this.syncAnimBar(); } }
     }
     this.showFrame();
   }
