@@ -1,0 +1,6 @@
+{
+  "id": "ornekler",
+  "name": "Örnekler",
+  "description": "Atölye3D ile gelen örnek tasarımlar: motor braketi ve montajı.",
+  "sources": [{ "glob": "designs/*.sculta" }]
+}

@@ -1,54 +1,27 @@
-# Atölye3D — design workspace
+# Atölye3D (the tool itself)
 
-Each design is one Sculta script, `designs/<name>.sculta`. Every change to a design is one git commit.
-A live viewer (http://127.0.0.1:8770/) rebuilds and reloads the model whenever a script is saved.
-The user looks at the model there, measures, and clicks points to leave notes for you.
+This repository is the Atölye3D tool: the viewer server, the command line, the agent skill and an example project.
+Designs do not live here; each project is its own folder (see `README.md`).
 
-## Tools
-- Sculta CLI: `sculta` (on PATH, or the path in `studio/config.local.json`; on this PC
-  `C:/Users/berka/Desktop/3d-agent-bench/tools/sculta/target/release/sculta.exe`)
-  (language reference: `sculta spec`, topics `sculta spec --topic scene|curves|deform|uv|remesh`).
-- MCP server `atolye3d` (`.mcp.json` for Claude Code, `.codex/config.toml` for Codex). It starts the viewer
-  server by itself. The viewer is your canvas: use it to show the user things, not only to look.
-  - Look: `set_view`, `screenshot` (all viewports in one image), `set_section`, `set_parts`, `set_display`
-    (shaded / plain / render / wire / xray, part colours, explode), `compare` (ghost of another revision).
-  - Several things at once: `set_layout` with 1-4 viewports (variants, revisions, display modes), `sync` cameras.
-  - Explain: `annotate` (dimension lines, Ø circles, arrows, labels), `show_panel` (markdown card with a table,
-    images, buttons), then `wait_for_user` to get the button the user pressed, a new note or measurement.
-  - Read the model: `get_features` (holes/cylinders with Ø, axis, centre; planar faces), `get_status`.
-  - Read the user: `get_notes`, `resolve_note`, `get_selection` (last click, measurements).
-  - Laser marks: the user draws on the model (hold L, or ✎ İşaretle) to show "here". Each stroke is a numbered
-    mark ✎1, ✎2 … that stays on the model. When the user says "here/this/şurası" or a ✎ number, call
-    `get_gestures` (returns the marks you have not read yet: path points, parts and holes/faces touched, and for a
-    circled region what is inside it). `clear_gestures` once a mark is handled. `get_pointer` = where the mouse is now.
-    The user's live selection (Seç/Ölç modes) and the measurement between two selected items come from
-    `get_selection`; a selection the user turns into a mark (✎ İşaret yap / Enter) is a mark of kind "seçim":
-    `selection` lists each item, e.g. a face with area, plane normal+offset or cylinder Ø/axis/height, an edge with
-    length, straight direction or circle Ø/centre, a part with its bbox. Use these numbers to find the exact line in
-    the script (Sculta does not export face names, so match by position, Ø and the part name).
-  - Motion: `animate` sweeps top-level numeric parameters (pose inputs like `open_deg = 0`) and plays the frames
-    (`preset=<param>` uses a `# @anim <param> <from> <to> <sec>s <easing>` line under units()). `get_params` lists them.
-    Show mechanisms moving instead of describing them.
-  - Anything else: `eval_js` runs JavaScript in the viewer (`app`, `THREE`).
+## Designing with it
 
-## Conventions
-- Start every script with `units("mm")`; model at real size. All points the tools give or take are
-  **mm in the Sculta frame (Z up)**; the "front" view looks along +Y.
-- The viewer exports the whole scene (`--scene`): every name without a leading `_` is a part.
-  Prefix helper meshes with `_` (`_rib = ...`) so only real parts show up.
-- Put the main dimensions as named parameters at the top of the script, with a short comment.
-- Keep the model watertight: the build runs `sculta eval --scene --critique --profile mechanical`;
-  read the result with `get_status` (or `rebuild`).
+Read `skills/atolye3d/SKILL.md` and follow it. Everything goes through `python atolye.py <command>`:
+`inbox` and `state` first, edit `designs/<name>.sculta` in the project, `report`, `shot`, then `show` a scene.
+Present on the stage, not in chat. One commit per design change, in the project's own repository.
 
-## Working loop
-1. `get_notes` (and `get_selection`) to see what the user asked for and where.
-2. Edit `designs/<name>.sculta`. Save; the viewer rebuilds within a second.
-3. `get_status` to confirm the build is OK; `set_view` + `screenshot` to look at the result
-   (`set_section` to look inside, `annotate` to point at what changed, `compare` against the previous commit).
-   When there is a real choice (variants, trade-offs), show them with `set_layout` + `show_panel` buttons and
-   `wait_for_user` instead of guessing.
-4. Commit that one change: `git add designs/<name>.sculta designs/<name>.notes.json && git commit -m "<name>: <what changed>"`.
-5. `resolve_note` with a one-line reply for each note you handled.
+## Changing the tool
 
-New design: create `designs/<name>.sculta`, then `open_design` and commit it as `"<name>: first version"`.
-Do not edit files under `studio/` unless the user asks for changes to the viewer itself.
+Only when the user asks for a change to Atölye3D itself.
+
+- `studio/server.py`: watcher, builds, HTTP API, the agent tools (`TOOLS` list; served at `/api/tool` and `/mcp`).
+- `studio/workspace.py`: projects (`atolye3d.json`), scenes (`.atolye/scenes`), inbox (`.atolye/inbox.json`).
+- `studio/viewer/viewer.js`: the 3D viewport, picking, measuring, marks, animation, agent commands (`COMMANDS`).
+- `studio/viewer/ui.js`: the two modes, library, revisions, compare tray, Ctrl+K, "Ajana gönder", the scene blocks
+  (`BLOCKS`).
+- `atolye.py`: thin command line over `/api/tool`; add a subcommand when a tool deserves a short name.
+- `skills/atolye3d/`: what agents read. Update it in the same change as any tool or scene-block change, then run
+  `python atolye.py install` so the installed copies match.
+
+Standard library only on the Python side; no build step and no Node on the browser side. Open tabs reload
+themselves when a file under `studio/viewer/` changes; restart the server (`python atolye.py stop`, then any
+command) after changing Python. Check a change in the real viewer before calling it done.

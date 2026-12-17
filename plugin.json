@@ -1,0 +1,20 @@
+{
+  "name": "atolye3d",
+  "displayName": "Atölye3D",
+  "version": "0.2.0",
+  "category": "design",
+  "description": "Agentic 3D design workshop: Sculta scripts, a live viewer with a stage the agent composes and a bench the user explores, STEP export and FreeCAD. Skill plus command line; no MCP server needed.",
+  "keywords": [
+    "3d",
+    "cad",
+    "sculta",
+    "viewer",
+    "step",
+    "freecad"
+  ],
+  "suggestedPrompts": [
+    "Design an L bracket for a NEMA 17 motor and show it on the stage",
+    "Look at what I marked in the viewer and fix it",
+    "Show me the last two revisions of this part side by side"
+  ]
+}

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>Atölye3D</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
 <link rel="stylesheet" href="/viewer/style.css">
 <script type="importmap">
 { "imports": {
@@ -14,7 +15,13 @@
 </head>
 <body>
 <header id="bar">
+  <button id="libToggle" title="Kitaplığı gizle / göster">☰</button>
   <span class="brand">Atölye3D</span>
+  <div class="group" id="uimode" title="Sahne: ajanın gösterdikleri · Keşfet: kendi tezgâhın">
+    <button data-ui="stage">Sahne</button>
+    <button data-ui="explore" class="on">Keşfet</button>
+  </div>
+  <span class="sep"></span>
   <div class="group" id="layouts" title="Aynı anda kaç görünüm">
     <button data-layout="1" class="on" title="Tek görünüm">▢</button>
     <button data-layout="2" title="Yan yana iki görünüm">◫</button>
@@ -69,15 +76,46 @@
     <button id="animBtn" title="Bir parametreyi tarayarak hareket göster">🎬 Hareket</button>
     <button id="shot" title="Ekran görüntüsünü indir">📷</button>
   </div>
+  <span class="sep"></span>
+  <div class="group">
+    <button id="stepBtn" title="Bu tasarımın STEP dosyasını indir">STEP</button>
+    <button id="fcBtn" title="STEP'i FreeCAD'de aç (teknik resim, hassas kesit, montaj kontrolü)">FreeCAD'de aç</button>
+    <button id="pinScene" title="Bu düzeni (görünümler, kesit, ölçüler) bir sahne olarak kaydet">📌 Sahneye iğnele</button>
+  </div>
+  <span class="grow"></span>
+  <button id="palBtn" title="Hızlı geçiş (Ctrl+K)">⌕ Ctrl+K</button>
+  <button id="askBtn" class="agentbtn" title="Seçimini, ölçülerini, işaretlerini ve bir notu ajana gönder">✉ Ajana gönder</button>
 </header>
+<nav id="lib">
+  <div class="libhead"><input id="libq" type="search" placeholder="Tasarım ara…"><button id="newProj" title="Yeni proje">＋</button></div>
+  <div id="libList"></div>
+  <section id="traySec">
+    <h3>Karşılaştırma rafı</h3>
+    <div id="tray"></div>
+    <div class="trayBtns"><button id="trayOpen" class="primary">Yan yana aç</button><button id="trayClear">Temizle</button></div>
+  </section>
+</nav>
 <main id="main">
   <div id="grid"></div>
+  <div id="stage" hidden>
+    <div id="stageHead"><div><h2 id="stageTitle"></h2><div id="stageMeta" class="muted"></div></div><span class="grow"></span><button id="stageDel" title="Bu sahneyi sil">🗑</button></div>
+    <div id="stageBody"></div>
+    <div id="stageHist"></div>
+  </div>
   <div id="panels"></div>
   <div id="animPop" hidden></div>
   <div id="galPop" hidden></div>
   <div id="galBar" hidden></div>
 </main>
 <aside id="side">
+  <section id="reqSec">
+    <h3>Ajana gönderdiklerin</h3>
+    <ol id="reqs" class="list"></ol>
+  </section>
+  <section>
+    <h3>Sürümler</h3>
+    <ol id="revs" class="list"></ol>
+  </section>
   <section>
     <h3>Seçim ve ölçü</h3>
     <div id="sel" class="mono muted">Modele tıkla.</div>
@@ -114,6 +152,20 @@
     <menu><button value="cancel">Vazgeç</button><button value="ok" class="primary">Kaydet</button></menu>
   </form>
 </dialog>
-<script type="module" src="/viewer/viewer.js"></script>
+<dialog id="askDlg">
+  <form method="dialog">
+    <b>Ajana gönder</b>
+    <div class="muted" id="askCtx"></div>
+    <textarea id="askText" rows="4" placeholder="Ne yapılsın? (boş bırakabilirsin: seçim ve işaretler yine gider)"></textarea>
+    <label class="mini"><input type="checkbox" id="askShot" checked> ekran görüntüsünü ekle</label>
+    <menu><button value="cancel">Vazgeç</button><button value="ok" class="primary">Gönder</button></menu>
+  </form>
+</dialog>
+<dialog id="palDlg">
+  <input id="palQ" type="search" placeholder="Tasarım, sahne ya da komut…" autocomplete="off">
+  <div id="palList"></div>
+</dialog>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script type="module" src="/viewer/ui.js"></script>
 </body>
 </html>

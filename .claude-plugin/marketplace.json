@@ -1,0 +1,7 @@
+{
+  "name": "atolye3d",
+  "owner": { "name": "Berkant Alperen" },
+  "plugins": [
+    { "name": "atolye3d", "source": "./", "description": "Agentic 3D design workshop: skill + command line for the Atölye3D viewer." }
+  ]
+}
