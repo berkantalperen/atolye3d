@@ -1,16 +1,21 @@
 units("mm")
-# PEARL A / Gimbal. Body coordinates, front -Y. Degrees, positive opening command.
-open_deg = 0  # 90 fully open
+# @anim open_deg 0 90 2.5s ease-in-out
+# @anim spin_deg 0 360 6s linear
+# PEARL A / Gimbal. Body origin at both spindle and yaw centre.
+open_deg = 0
 spin_deg = 0
 drawer = 0
-edge = 150
-corner = 10
+edge = 212
+corner = 12
 wall = 4
-window_d = 104
-pearl_d = 110
+window_d = 130
+pearl_d = 160
 skin = 3
-mouth_d = 72
-depth = 38
+mouth_d = 94
+lip_r = 4.5
+gap = 1.5
+setback = 3
+depth = 52
 case_d = 42
 case_h = 12
 pillow_w = 36
@@ -20,8 +25,13 @@ _R = pearl_d/2
 _r = _R-skin
 _m = mouth_d/2
 _w = window_d/2
-_lip = sqrt(_R*_R-_m*_m)
-_floor = _lip-depth
+_nose = _R+setback
+_cy = edge/2-_nose
+_joint = _cy+edge/2-corner-1
+# Centre of the tangent round in the mouth meridian.
+_rc = _m+lip_r
+_tc = sqrt((_R-lip_r)*(_R-lip_r)-_rc*_rc)
+_floor = _tc+lip_r-depth
 _i = edge-2*wall
 def _body(p) = p | rot(-90*drawer,0,0) | smooth(32)
 def _yaw(p) = _body(p | rot(0,0,-open_deg))
@@ -34,27 +44,41 @@ def _steel(p) = p | mat("Satin nickel",color=(0.53,0.56,0.59),metallic=0.76,roug
 def _gold(p) = p | mat("Champagne",color=(0.83,0.65,0.40),metallic=0.72,roughness=0.28)
 def _alloy(p) = p | mat("Graphite",color=(0.17,0.19,0.21),metallic=0.53,roughness=0.39)
 # Full perimeter lift-off rear cap, joint just before the corner tangent.
-_shell = box(edge,edge,edge) | bevel(all,corner,segs=8) | cut(box(_i,_i,_i) | bevel(all,corner-wall,segs=8))
-kup = _dark(_body(_shell | cut(box(160,30,160,at=(0,79,0))) | cut(cyl(_w,20,axis=y,segs=96,at=(0,-73,0)))))
-kapak = _dark(_body(_shell | intersect(box(160,30,160,at=(0,79.45,0)))))
-def _seal(w,r) = box(w,w,0.45) | bevel(vertical,r,segs=8) | rot(90,0,0) | move(0,64.225,0)
-conta = _alloy(_body(_seal(147,8.5) | cut(box(143,143,3) | bevel(vertical,6.5,segs=8) | rot(90,0,0) | move(0,64.225,0))))
-# Recessed light trap masks the projected side opening (lip at X=41.58).
+_shell = box(edge,edge,edge) | bevel(all,corner,segs=10) | cut(box(_i,_i,_i) | bevel(all,corner-wall,segs=10)) | move(0,_cy,0)
+_split = box(edge+4,30,edge+4,at=(0,_joint+15,0))
+kup = _dark(_body(_shell | cut(_split) | cut(cyl(_w+3,20,axis=y,segs=192,at=(0,-_nose,0)))))
+kapak = _dark(_body(_shell | intersect(_split | move(0,0.45,0))))
+def _seal(w,r) = box(w,w,0.45) | bevel(vertical,r,segs=8) | rot(90,0,0) | move(0,_joint+0.225,0)
+conta = _alloy(_body(_seal(edge-2,11) | cut(_seal(edge-6,9))))
+# Constant bore, rolled front edge and spherical relief on the inner return.
+# 0.02 machining allowance for tessellation across the 192 facets.
 def _front(p) = _body(p | rot(90,0,0))
-pencere = _dark(_front(revolve([(38,55),(40,55),(54,70),(54,71),(51.9,71),(38,56),(38,55)],segs=96)))
-cerceve = _gold(_front(revolve([(51.4,74.6),(51.4,71),(52,71),(52,74.95),(51.75,74.95),(51.4,74.6)],segs=96)))
-# Turned shell with an integral hollow journal on the presentation side.
-_a = asin(37.5/_R)
-_b = asin(37.5/_r)
-_out = [(_R*sin(_a+(pi-0.10-_a)*j/64),_R*cos(_a+(pi-0.10-_a)*j/64)) for j in range(65)]
-_in = [(_r*sin(pi-0.10-(pi-0.10-_b)*j/64),_r*cos(pi-0.10-(pi-0.10-_b)*j/64)) for j in range(65)]
-_globe = revolve(_out+[(3,-55),(3,-51.9)]+_in+[(37.5,_floor),(36,_floor),(36,46),(37.5,46),(37.5,sqrt(_R*_R-37.5*37.5))],segs=96)
-inci = _spin(_ax(_globe)) | mat("Porcelain",color=(0.965,0.947,0.90),metallic=0.07,roughness=0.23)
-astar = _spin(_ax(_disc(37.5,2,_floor-1))) | mat("Suede",color=(0.44,0.36,0.30))
+_seat = _R+gap+0.02
+def _land(r) = sqrt(_seat*_seat-r*r)
+_roll = [(_w+1-cos(j*pi/24),_nose-1+sin(j*pi/24)) for j in range(13)]
+_return = [(_w+3-j/4,_land(_w+3-j/4)) for j in range(13)]
+cerceve = _front(revolve(_roll+[(_w+3,_nose)]+_return+[(_w,_nose-1)],segs=192)) | mat("Pale champagne",color=(0.86,0.75,0.58),metallic=0.62,roughness=0.34)
+# Porcelain return behind the side-facing mouth screens the back of the case.
+def _china(p) = p | mat("Porcelain",color=(0.965,0.947,0.90),metallic=0.07,roughness=0.23)
+_guard = [(83*cos(j/50),83*sin(j/50)) for j in range(1,55)]+[(85*cos(1.08-j/50),85*sin(1.08-j/50)) for j in range(55)]+[(102,0),(102,-4),(83,-4),(83,0)]
+pencere = _china(_body(extrude2d(_guard,-65,65)))
+# Sphere and lip share a tangent. Return down the cylindrical throat to the cup.
+_a = asin(_rc/(_R-lip_r))
+_b = asin((_m+skin)/_r)
+_out = [(_R*sin(_a+(pi-asin(5/_R)-_a)*j/112),_R*cos(_a+(pi-asin(5/_R)-_a)*j/112)) for j in range(113)]
+_in = [(_r*sin(pi-asin(5/_r)-(pi-asin(5/_r)-_b)*j/96),_r*cos(pi-asin(5/_r)-(pi-asin(5/_r)-_b)*j/96)) for j in range(97)]
+_round = [(_rc+lip_r*cos(pi-(pi/2+_a)*j/28),_tc+lip_r*sin(pi-(pi/2+_a)*j/28)) for j in range(28)]
+_globe = revolve(_out+_in+[(_m+skin,_floor),(_m,_floor)]+_round+[(_R*sin(_a),_R*cos(_a))],segs=160)
+inci = _china(_spin(_ax(_globe)))
+# Suede cup with a swept heel and a rolled edge below the porcelain lip.
+_heel = [(_m-10+8*cos(j*pi/32),_floor+8-8*sin(j*pi/32)) for j in range(17)]
+_welt = [(_m-1+cos(j*pi/16),_tc-2+sin(j*pi/16)) for j in range(17)]
+_cup = revolve([(0,_floor-3),(_m+skin,_floor-3),(_m+skin,_floor),(_m,_floor)]+_welt+_heel+[(0,_floor),(0,_floor-3)],segs=128)
+astar = _spin(_ax(_cup)) | mat("Suede",color=(0.31,0.205,0.155),roughness=0.94)
 # Strap wraps continuously around a rounded bolster. Dial is built in YZ.
 def _pad(d,w,h,r) = box(d,w,h) | bevel(all,r,segs=6) | move(_floor+16,0,0)
 yastik = _spin(_pad(pillow_d,pillow_w,pillow_h,9)) | mat("Chamois",color=(0.71,0.59,0.46),roughness=0.89)
-_band = _pad(32,46,54,11) | cut(_pad(28,48,50,9)) | intersect(box(60,19,60,at=(20,0,0)))
+_band = _pad(32,46,54,11) | cut(_pad(28,48,50,9)) | intersect(box(60,19,60,at=(_floor+16,0,0)))
 kayis = _spin(_band) | mat("Espresso",color=(0.21,0.125,0.085),roughness=0.68)
 _face = _floor+32+case_h
 _case = _disc(case_d/2,case_h,_face-case_h/2) | bevel(all,0.55,segs=3) | cut(_disc(18.6,4,_face+0.8))
@@ -62,53 +86,48 @@ _lugs = [box(10,3,9,at=(_face-9,sy*11,sz*20)) | bevel(all,1,segs=3) for (sy,sz) 
 saat = _steel(_spin(_ax(_case) | add(_lugs) | add(cyl(2.6,4,axis=y,at=(_face-6,22,0)))))
 kadran = _spin(_ax(_disc(18.55,0.35,_face-1.025))) | mat("Midnight",color=(0.03,0.105,0.145),roughness=0.31)
 bezel = _gold(_spin(_ax(_ring(19.8,18.6,0.35,_face+0.175))))
-_marks = [box(0.36,0.78,3,at=(_face-0.66,0,15.8)) | rot(j*30,0,0) for j in range(12)]
+_marks = [box(0.36,0.78,3,at=(_face-0.67,0,15.8)) | rot(j*30,0,0) for j in range(12)]
 indeks = _gold(_spin(_marks))
 _hh = box(0.34,1.45,12,at=(_face-0.40,0,4.5)) | rot(55,0,0)
 _mm = box(0.3,0.9,17,at=(_face-0.06,0,6.5)) | rot(-60,0,0)
 ibre = _gold(_spin(_hh | add(_mm) | add(_ax(_disc(1.35,1.25,_face-0.23)))))
-# Bearings shown as cartridges. Inner races and shaft fits are contact interfaces.
-on_rulman = _alloy(_yaw(_ax(_ring(41,37.5,4,44))))
-arka_rulman = _steel(_yaw(_ax(_ring(8,3,5,-59.5))))
-mil = _steel(_spin(_ax(_disc(3,16,-59))))
-# Frameless pancake motors stacked on the fixed bottom skin, rotors in the bores.
-kurma_motoru = _alloy(_body(_ring(20,10.4,3.8,-69.1)))
-tabla_motoru = _alloy(_body(_ring(24,12,3.7,-65.35)))
-# Positive spin around X: bevel contact is at (-r,0,-r) relative to apex.
-# Inner Z angle = yaw - spin. Software follows yaw 1:1 during presentation
-# to hold spin. Both stators stay fixed. No moving wires or slip ring.
+# Duplex rear bearing takes the overturning moment without a front hoop.
+arka_rulman = _steel(_yaw([_ax(_ring(11,5,4,t)) for t in [-84,-89]]))
+mil = _steel(_spin(_ax(_disc(5,21,-87))))
+kurma_motoru = _alloy(_body(_ring(20,10.4,4,-100)))
+tabla_motoru = _alloy(_body(_ring(24,12,4,-96)))
+# Equal bevels. The inner drive follows yaw 1:1 to hold the dial upright.
 def _input(p) = _body(p | rot(0,0,-open_deg-spin_deg))
-rotor = _gold(_input(_disc(8.8,2.25,-68.375) | add(_disc(1.2,4.25,-65.525))))
-kovan = _gold(_yaw(_ring(10.4,5,2.2,-64.6) | add(_ring(9,5,1.5,-62.75))))
-# Fixed outer turntable race with a raised rotating flange.
-tabla_yatak = _steel(_body(_ring(43,36,6,-68)))
-tabla = _alloy(_yaw(_ring(35.9,31,7.5,-65.75)))
-# Fork is split down the middle of its bridge for the horizontal transfer.
-_deck = box(111,17,4,at=(-6.5,0,-60)) | bevel(vertical,3,segs=4) | cut(box(68,5.6,10,at=(-34,0,-60))) | cut(_disc(6.6,10,-60)) | cut([cyl(3,4,axis=x,at=(t,0,-60)) for t in [-59.5,-12]])
-_left = box(5,16,60,at=(-59.5,0,-30)) | add(cyl(9.5,5,axis=x,at=(-59.5,0,0))) | cut(cyl(8,9,axis=x,at=(-59.5,0,0))) | cut(box(8,5.6,8,at=(-59.5,0,-60))) | cut(cyl(3,4,axis=x,at=(-59.5,0,-60)))
-_right = box(4,12,21,at=(44,0,-49.5)) | cut(cyl(41,10,axis=x,at=(44,0,0),segs=96))
-catal = _alloy(_yaw(_deck | add(_left) | add(_right)))
-# A direct vertical spindle through the globe would cut the rotating shell.
-# Use a 1:1 mitre pair below it, then equal pulleys up the blind arm.
-def _low(p) = _yaw(p | rot(spin_deg,0,0) | move(0,0,-60))
-# Truncated pitch cones stand in for teeth.
-konik_z = _gold(_input(cone(3.35,1.55,1.8,segs=48,at=(0,0,-62.5))))
+rotor = _gold(_input(_disc(8.8,2.2,-99.3) | add(_disc(1.2,6,-95.4))))
+kovan = _gold(_yaw(_ring(10.4,6.4,2.4,-95.2) | add(_ring(9,6.4,2.5,-92.75))))
+tabla_yatak = _steel(_body(_ring(43,37,8,-98)))
+tabla = _alloy(_yaw(_ring(35.4,31,8.5,-95.75)))
+_deck = box(137,20,5,at=(-23,0,-89)) | bevel(vertical,3,segs=5) | cut(box(98,6,10,at=(-49,0,-89))) | cut(_disc(7,10,-89)) | cut([cyl(3.5,5,axis=x,segs=96,at=(t,0,-89)) for t in [-86.5,-14]])
+_arm = box(9,21,89,at=(-86.5,0,-44.5)) | add(cyl(14,9,axis=x,at=(-86.5,0,0))) | cut(cyl(11,14,axis=x,at=(-86.5,0,0),segs=96)) | cut(box(12,6,10,at=(-86.5,0,-89))) | cut(cyl(3.5,5,axis=x,segs=96,at=(-86.5,0,-89)))
+catal = _alloy(_yaw(_deck | add(_arm)))
+def _low(p) = _yaw(p | rot(spin_deg,0,0) | move(0,0,-89))
+konik_z = _gold(_input(cone(3.35,1.55,1.8,segs=48,at=(0,0,-91.5))))
 konik_x = _gold(_low(_ax(cone(3.35,1.55,1.8,segs=48,at=(0,0,-2.5)))))
-ara_mil = _steel(_low(_ax(_disc(1.2,63.6,-35.2))))
-burclar = _gold(_yaw([_ax(_ring(3,1.2,4,t)) | move(0,0,-60) for t in [-59.5,-12]]))
-ust_kasnak = _gold(_spin(_ax(_ring(4.5,3,4,-65))))
-alt_kasnak = _gold(_low(_ax(_ring(4.5,1.2,4,-65))))
-def _loop(r,h) = box(h,2*r,60,at=(-65,0,-30)) | add([cyl(r,h,axis=x,segs=48,at=(-65,0,t)) for t in [-60,0]])
-kayis_tahrik = _dark(_yaw(_loop(5.5,3) | cut(_loop(4.5,5))))
-kart = _body(box(46,16,1.6,at=(0,56,-70.2)) | bevel(vertical,2,segs=4)) | mat("FR4",color=(0.04,0.23,0.19))
-suruculer = _dark(_body([box(9,9,2,at=(t,56,-68.4)) for t in [-14,0,14]]))
+ara_mil = _steel(_low(_ax(_disc(0.95,94.1,-50.45))))
+burclar = _gold(_yaw([_ax(_ring(3.5,0.95,5,t)) | move(0,0,-89) for t in [-86.5,-14]]))
+ust_kasnak = _gold(_spin(_ax(_ring(6,5,4,-95.5))))
+alt_kasnak = _gold(_low(_ax(_ring(6,0.95,4,-95.5))))
+def _loop(r,h) = box(h,2*r,89,at=(-95.5,0,-44.5)) | add([cyl(r,h,axis=x,segs=64,at=(-95.5,0,t)) for t in [-89,0]])
+kayis_tahrik = _dark(_yaw(_loop(7,3) | cut(_loop(6,5))))
+kart = _body(box(46,16,1.6,at=(0,105,-101.2)) | bevel(vertical,2,segs=4)) | mat("FR4",color=(0.04,0.23,0.19))
+suruculer = _dark(_body([box(9,9,2,at=(t,105,-99.4)) for t in [-14,0,14]]))
 
-# Verification via sculta eval with clearance(a,b), mm. Six poses:
-# shelf closed spin 0/90/180/270, shelf open 90 spin 0, drawer closed spin 0.
-# Minima: pearl to shell 16, pearl to window funnel 9.01, pearl to fork 2.55,
-# pearl to X bevel 1.76, fork to upper stator 1.50, transfer shaft to fork
-# 1.60, belt to fork 1.50, belt to rear cover 4.39, belt to ICs 3.55.
-# Bearing fits and the mating pitch cones are working interfaces, not free gaps.
-# Belt shown as its invariant swept volume. The 104 mm rim tapers to a 76 mm
-# sight line so the side journal stays hidden on axis. Verify oblique visibility
-# and motor torque with a physical sample before detailing the cartridges.
+# Verification in mm, sculta eval --scene with clearance(a,b) via stdin.
+# Shelf open_deg       0       22.5     45       67.5     90  (spin 0)
+# inci / cerceve       1.5028  1.5029   1.5027   1.5030   1.5194
+# Closed shelf spin 0/90/180/270 and closed drawer spin 0: 1.5028 each.
+# The shared origin is fixed under Rx(spin), Rz(-open), then Rx(-90*drawer).
+# At full open +X maps to -Y (drawer +Z). No eccentric translation.
+# Minima over these nine poses: globe to side screen 2.9959, arm 2.7379,
+# rear bearing 2.1564, case 22.0002. Liner to rim 10.1694, watch 25.8649.
+# Belt to case 4.3679, lid 20.3544, board 4.4000, drivers 4.2438, arm 2.5000.
+# Yoke to stator and turntable race 2.5000. Both motor gaps and table/race
+# 1.5991. Rotor to floor 1.6000, to sleeve 1.8000. Transfer shaft to sleeve
+# 1.5500, to arm 2.0500. X and Z bevels to sleeve 2.0969 and 3.0484.
+# Shaft fits, belt contact and mating pitch cones are intentional interfaces.
+# Belt is its invariant swept volume. Bearing loads and torque need bench tests.
