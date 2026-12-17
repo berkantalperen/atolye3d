@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Sculta Studio</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/viewer/style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header id="bar">
+  <span class="brand">Sculta Studio</span>
+  <select id="design" title="Tasarım"></select>
+  <select id="rev" title="Sürüm (git geçmişi)"></select>
+  <span class="sep"></span>
+  <div class="group" id="modes">
+    <button data-mode="look" class="on" title="Döndür / seç (Esc)">Gez</button>
+    <button data-mode="measure" title="İki nokta arası ölç (M)">Ölç</button>
+    <button data-mode="note" title="Tıkladığın noktaya not bırak (N)">Not</button>
+  </div>
+  <span class="sep"></span>
+  <div class="group" id="views">
+    <button data-view="iso" title="İzometrik (1)">İzo</button>
+    <button data-view="front" title="Ön (2)">Ön</button>
+    <button data-view="right" title="Sağ (3)">Sağ</button>
+    <button data-view="top" title="Üst (4)">Üst</button>
+    <button id="fit" title="Sığdır (F)">Sığdır</button>
+    <button id="ortho" title="Ortografik / perspektif (O)">Orto</button>
+  </div>
+  <span class="sep"></span>
+  <div class="group">
+    <select id="secAxis" title="Kesit düzlemi">
+      <option value="none">Kesit yok</option><option value="x">Kesit X</option>
+      <option value="y">Kesit Y</option><option value="z">Kesit Z</option>
+    </select>
+    <input id="secOff" type="range" min="0" max="1000" value="500" title="Kesit konumu">
+    <button id="secFlip" title="Kesit yönünü çevir">⇄</button>
+  </div>
+  <span id="build" class="pill">…</span>
+</header>
+<div id="stage">
+  <canvas id="c"></canvas>
+  <div id="labels"></div>
+  <div id="err" hidden></div>
+  <div id="hint"></div>
+</div>
+<aside id="side">
+  <section>
+    <h3>Seçim</h3>
+    <div id="sel" class="mono muted">Modele tıkla.</div>
+  </section>
+  <section>
+    <h3>Notlar <button id="showResolved" class="tiny" title="Çözülenleri göster/gizle">çözülenler</button></h3>
+    <ol id="notes"></ol>
+  </section>
+  <section>
+    <h3>Parçalar</h3>
+    <div id="parts"></div>
+  </section>
+  <section>
+    <h3>Sculta raporu</h3>
+    <pre id="report" class="mono"></pre>
+  </section>
+</aside>
+<dialog id="noteDlg">
+  <form method="dialog">
+    <div class="mono muted" id="notePt"></div>
+    <textarea id="noteText" rows="4" placeholder="Bu noktada ne değişmeli?"></textarea>
+    <menu><button value="cancel">Vazgeç</button><button value="ok" class="primary">Kaydet</button></menu>
+  </form>
+</dialog>
+<script type="module" src="/viewer/viewer.js"></script>
+</body>
+</html>

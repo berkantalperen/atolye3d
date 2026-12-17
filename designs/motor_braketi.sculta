@@ -1,0 +1,19 @@
+units("mm")
+# NEMA 17 motor braketi: L profil, iki destek kaburgası
+# --- parametreler
+t = 6          # sac kalınlığı
+L = 80         # taban genişliği (x)
+W = 50         # taban derinliği (y)
+H = 62         # dikey plaka yüksekliği (z)
+zc = 36        # motor ekseni yüksekliği
+# --- gövde
+_base = box(L, W, t, at=(0, 0, t/2))
+_wall = box(60, t, H, at=(0, W/2 - t/2, H/2))
+_rib = extrude2d([(-t, W/2 - t), (-t, -10), (-50, W/2 - t)], -2.5, 2.5) | rot(0, 90, 0)
+_body = _base | add(_wall) | add(_rib, at=(-25, 0, 0)) | add(_rib, at=(25, 0, 0))
+# --- delikler
+_pilot = cyl(11, 3*t, segs=96, axis=y, at=(0, W/2 - t/2, zc))
+_m3 = [cyl(1.7, 3*t, segs=32, axis=y, at=(sx*15.5, W/2 - t/2, zc + sz*15.5)) for (sx, sz) in [(-1,-1),(1,-1),(-1,1),(1,1)]]
+_mount = [cyl(3.3, 3*t, segs=48, at=(sx*32, yy, t/2)) for (sx, yy) in [(-1,-15),(1,-15),(-1,5),(1,5)]]
+braket = _body | cut(_pilot) | cut(_m3) | cut(_mount)
+    | mat("Al 6061", color=(0.78,0.80,0.83), metallic=0.6, roughness=0.42) | smooth(30)

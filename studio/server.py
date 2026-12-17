@@ -1,0 +1,644 @@
+"""Sculta Studio: live viewer server + MCP endpoint.
+
+One process does everything:
+  * watches designs/*.sculta and rebuilds each into build/<name>.glb with Sculta
+  * serves the three.js viewer (http://127.0.0.1:8770/)
+  * pushes reloads and commands to open viewer tabs over Server-Sent Events
+  * stores the user's notes in designs/<name>.notes.json
+  * answers MCP (JSON-RPC over HTTP POST) at /mcp; mcp_stdio.py bridges stdio clients to it
+
+Standard library only. Coordinates exchanged with the agent and the user are in the
+Sculta frame (Z up) in millimetres.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+ROOT = Path(__file__).resolve().parent.parent
+STUDIO = ROOT / "studio"
+VIEWER = STUDIO / "viewer"
+DESIGNS = ROOT / "designs"
+BUILD = ROOT / "build"
+SHOTS = BUILD / "shots"
+REVS = BUILD / "rev"
+
+CFG = json.loads((STUDIO / "config.json").read_text(encoding="utf-8"))
+SCULTA = os.environ.get("SCULTA_EXE") or CFG["sculta_exe"]
+HOST = CFG.get("host", "127.0.0.1")
+PORT = int(os.environ.get("STUDIO_PORT") or CFG.get("port", 8770))
+URL = f"http://{HOST}:{PORT}/"
+NOWIN = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+
+for d in (DESIGNS, BUILD, SHOTS, REVS):
+    d.mkdir(parents=True, exist_ok=True)
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# --------------------------------------------------------------------------- build
+
+class Builds:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.status: dict[str, dict] = {}   # name -> {ok, version, error, report, built_at, seconds}
+        self.mtimes: dict[str, float] = {}
+
+    def build(self, name: str) -> dict:
+        src = DESIGNS / f"{name}.sculta"
+        out = BUILD / f"{name}.glb"
+        tmp = BUILD / f"{name}.tmp.glb"
+        t0 = time.time()
+        res = run_sculta(src, tmp, cwd=DESIGNS)
+        with self.lock:
+            prev = self.status.get(name, {})
+            st = {"ok": res["ok"], "error": res["error"], "report": res["report"],
+                  "built_at": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": round(time.time() - t0, 2),
+                  "version": prev.get("version", 0)}
+            if res["ok"]:
+                os.replace(tmp, out)
+                st["version"] = prev.get("version", 0) + 1
+            else:
+                tmp.unlink(missing_ok=True)
+                st["last_good_version"] = prev.get("version", 0)
+            self.status[name] = st
+        log("build", name, "OK" if res["ok"] else "FAILED", f"{st['seconds']}s")
+        return st
+
+    def get(self, name):
+        with self.lock:
+            return dict(self.status.get(name, {}))
+
+    def watch(self):
+        while True:
+            try:
+                for f in DESIGNS.glob("*.sculta"):
+                    m = f.stat().st_mtime
+                    if self.mtimes.get(f.stem) != m:
+                        self.mtimes[f.stem] = m
+                        time.sleep(0.15)  # let the editor finish writing
+                        st = self.build(f.stem)
+                        hub.broadcast({"type": "build", "design": f.stem, "ok": st["ok"],
+                                       "version": st["version"], "error": st["error"]})
+            except Exception as e:  # keep watching whatever happens
+                log("watch error", e)
+            time.sleep(0.4)
+
+
+def run_sculta(src: Path, out: Path, cwd: Path) -> dict:
+    cmd = [SCULTA, "eval", "--scene", "--json", "--critique", "--profile", "mechanical",
+           "--out", str(out), str(src)]
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=300, creationflags=NOWIN)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Sculta 300 s içinde bitmedi (timeout).", "report": ""}
+    report, text = None, ""
+    try:
+        report = json.loads(p.stdout)
+        text = report.get("text") or ""
+    except Exception:
+        text = p.stdout
+    ok = p.returncode == 0 and out.exists()
+    err = ""
+    if not ok:
+        err = (p.stderr.strip() or text.strip() or f"exit code {p.returncode}")[-4000:]
+    return {"ok": ok, "error": err, "report": text[-12000:]}
+
+
+builds = Builds()
+
+
+def git(*args, check=False) -> str:
+    p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", creationflags=NOWIN)
+    if check and p.returncode:
+        raise RuntimeError(p.stderr.strip())
+    return p.stdout
+
+
+def history(name: str, limit=50) -> list[dict]:
+    out = git("log", f"-n{limit}", "--format=%H%x1f%h%x1f%ad%x1f%s", "--date=format:%Y-%m-%d %H:%M",
+              "--", f"designs/{name}.sculta")
+    rows = []
+    for line in out.splitlines():
+        parts = line.split("\x1f")
+        if len(parts) == 4:
+            rows.append({"sha": parts[0], "short": parts[1], "date": parts[2], "subject": parts[3]})
+    return rows
+
+
+def rev_glb(name: str, sha: str) -> Path:
+    sha = "".join(c for c in sha if c in "0123456789abcdef")[:40]
+    out = REVS / f"{name}-{sha[:12]}.glb"
+    if out.exists():
+        return out
+    src_text = git("show", f"{sha}:designs/{name}.sculta", check=True)
+    src = REVS / f"{name}-{sha[:12]}.sculta"
+    src.write_text(src_text, encoding="utf-8")
+    res = run_sculta(src, out, cwd=DESIGNS)
+    if not res["ok"]:
+        raise RuntimeError(res["error"])
+    return out
+
+
+# --------------------------------------------------------------------------- notes
+
+notes_lock = threading.Lock()
+
+
+def notes_path(name):
+    return DESIGNS / f"{name}.notes.json"
+
+
+def load_notes(name) -> list[dict]:
+    p = notes_path(name)
+    if not p.exists():
+        return []
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def save_notes(name, notes):
+    notes_path(name).write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def head_short():
+    return git("rev-parse", "--short", "HEAD").strip()
+
+
+# --------------------------------------------------------------------------- viewer hub (SSE)
+
+class Hub:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clients: list[queue.Queue] = []
+        self.pending: dict[str, dict] = {}
+        self.state: dict = {}         # last state reported by a viewer tab
+        self.selection: dict = {}     # last pick / measurement
+        self.current = CFG.get("default_design")
+
+    def add(self):
+        q = queue.Queue()
+        with self.lock:
+            self.clients.append(q)
+        return q
+
+    def remove(self, q):
+        with self.lock:
+            if q in self.clients:
+                self.clients.remove(q)
+
+    def count(self):
+        with self.lock:
+            return len(self.clients)
+
+    def broadcast(self, msg):
+        with self.lock:
+            for q in self.clients:
+                q.put(msg)
+
+    def call(self, action, params=None, timeout=20.0):
+        """Send a command to the viewer tabs and wait for the first answer."""
+        if self.count() == 0:
+            webbrowser.open(URL)
+            t_end = time.time() + 12
+            while self.count() == 0 and time.time() < t_end:
+                time.sleep(0.2)
+            if self.count() == 0:
+                raise RuntimeError("Açık viewer sekmesi yok; tarayıcıda " + URL + " açılamadı.")
+            time.sleep(1.5)  # give the page time to load the model
+        cid = uuid.uuid4().hex
+        ev = threading.Event()
+        with self.lock:
+            self.pending[cid] = {"event": ev, "result": None}
+        self.broadcast({"type": "cmd", "id": cid, "action": action, "params": params or {}})
+        if not ev.wait(timeout):
+            with self.lock:
+                self.pending.pop(cid, None)
+            raise RuntimeError(f"Viewer '{action}' komutuna {timeout:.0f} s içinde yanıt vermedi.")
+        with self.lock:
+            res = self.pending.pop(cid)["result"]
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "viewer error")
+        return res.get("result")
+
+    def resolve(self, cid, res):
+        with self.lock:
+            p = self.pending.get(cid)
+            if p and not p["event"].is_set():
+                p["result"] = res
+                p["event"].set()
+
+
+hub = Hub()
+
+
+def designs_list():
+    rows = []
+    for f in sorted(DESIGNS.glob("*.sculta"), key=lambda f: -f.stat().st_mtime):
+        st = builds.get(f.stem)
+        n_open = sum(1 for n in load_notes(f.stem) if n.get("status") == "open")
+        rows.append({"name": f.stem, "modified": time.strftime("%Y-%m-%d %H:%M:%S",
+                                                               time.localtime(f.stat().st_mtime)),
+                     "build_ok": st.get("ok"), "version": st.get("version", 0), "open_notes": n_open})
+    return rows
+
+
+def current_design():
+    if hub.state.get("design"):
+        return hub.state["design"]
+    if hub.current and (DESIGNS / f"{hub.current}.sculta").exists():
+        return hub.current
+    ds = designs_list()
+    return ds[0]["name"] if ds else None
+
+
+# --------------------------------------------------------------------------- MCP tools
+
+def _design_arg(args):
+    name = args.get("design") or current_design()
+    if not name or not (DESIGNS / f"{name}.sculta").exists():
+        raise ValueError(f"Tasarım bulunamadı: {name!r}. list_designs ile bakın.")
+    return name
+
+
+def t_list_designs(a):
+    return {"designs": designs_list(), "viewer_url": URL, "viewer_tabs": hub.count()}
+
+
+def t_open_design(a):
+    name = _design_arg(a)
+    hub.current = name
+    if hub.count() == 0:
+        webbrowser.open(URL + f"?design={name}")
+        return {"opened": name, "note": "Tarayıcıda yeni viewer sekmesi açıldı."}
+    hub.call("open_design", {"name": name, "rev": a.get("rev")})
+    return {"opened": name, "rev": a.get("rev") or "çalışma kopyası"}
+
+
+def t_get_status(a):
+    name = _design_arg(a)
+    st = builds.get(name) or builds.build(name)
+    notes = load_notes(name)
+    return {"design": name, "build": st, "viewer_tabs": hub.count(), "viewer_state": hub.state,
+            "open_notes": [n for n in notes if n.get("status") == "open"],
+            "last_commit": (history(name, 1) or [None])[0]}
+
+
+def t_set_view(a):
+    params = {k: a[k] for k in ("view", "eye", "target", "up", "fit", "ortho") if k in a}
+    return hub.call("set_view", params)
+
+
+def t_screenshot(a):
+    params = {"width": a.get("width"), "height": a.get("height"), "labels": a.get("labels", True)}
+    try:
+        res = hub.call("screenshot", params, timeout=30)
+        png = base64.b64decode(res["png"].split(",", 1)[1])
+        src = "viewer"
+    except RuntimeError as e:
+        # No browser: fall back to Sculta's own renderer.
+        name = _design_arg(a)
+        out = SHOTS / f"{name}-sculta-{int(time.time())}.png"
+        view = a.get("view") or "iso"
+        p = subprocess.run([SCULTA, "render", "--scene", "--view", view, "--size", str(a.get("width") or 800),
+                            "--out", str(out), str(DESIGNS / f"{name}.sculta")], cwd=DESIGNS,
+                           capture_output=True, text=True, creationflags=NOWIN)
+        if p.returncode or not out.exists():
+            raise RuntimeError(f"{e}; sculta render de başarısız: {p.stderr[-500:]}")
+        png = out.read_bytes()
+        src = f"sculta render ({e})"
+        res = {}
+    path = SHOTS / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
+    path.write_bytes(png)
+    meta = {"saved": str(path), "source": src, "camera": res.get("camera"), "design": res.get("design")}
+    return [{"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"},
+            {"type": "text", "text": json.dumps(meta, ensure_ascii=False)}]
+
+
+def t_get_notes(a):
+    name = _design_arg(a)
+    status = a.get("status", "open")
+    notes = load_notes(name)
+    if status != "all":
+        notes = [n for n in notes if n.get("status") == status]
+    return {"design": name, "notes": notes}
+
+
+def t_resolve_note(a):
+    name = _design_arg(a)
+    with notes_lock:
+        notes = load_notes(name)
+        for n in notes:
+            if n["id"] == a["id"]:
+                n["status"] = "resolved"
+                n["reply"] = a.get("reply", "")
+                n["resolved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                save_notes(name, notes)
+                hub.broadcast({"type": "notes", "design": name})
+                return n
+    raise ValueError(f"Not bulunamadı: {a['id']}")
+
+
+def t_get_selection(a):
+    return hub.selection or {"info": "Kullanıcı henüz bir nokta seçmedi veya ölçüm yapmadı."}
+
+
+def t_show_marker(a):
+    return hub.call("marker", {"point": a["point"], "label": a.get("label", ""), "clear": a.get("clear", False)})
+
+
+def t_clear_markers(a):
+    return hub.call("clear_markers", {})
+
+
+def t_set_section(a):
+    return hub.call("section", {"axis": a.get("axis", "none"), "offset": a.get("offset", 0),
+                                "flip": a.get("flip", False)})
+
+
+def t_set_parts(a):
+    return hub.call("parts", {"visible": a.get("visible"), "ghost": a.get("ghost", False)})
+
+
+def t_rebuild(a):
+    name = _design_arg(a)
+    st = builds.build(name)
+    hub.broadcast({"type": "build", "design": name, "ok": st["ok"], "version": st["version"], "error": st["error"]})
+    return st
+
+
+PT = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+DES = {"type": "string", "description": "Tasarım adı (designs/<ad>.sculta). Boşsa viewer'daki tasarım."}
+
+TOOLS = [
+    ("list_designs", t_list_designs, "List the designs in the workspace with build status and open note counts.",
+     {}),
+    ("open_design", t_open_design, "Show a design in the viewer (optionally an older git revision).",
+     {"design": DES, "rev": {"type": "string", "description": "git commit sha; omit for the working copy"}}),
+    ("get_status", t_get_status,
+     "Build status and Sculta report (watertight, critique) of a design, the viewer camera/section state and its open notes.",
+     {"design": DES}),
+    ("set_view", t_set_view,
+     "Move the viewer camera. Either a preset view (iso, front, back, left, right, top, bottom) or eye/target "
+     "points in the Sculta frame (Z up, mm). fit=true frames the whole model.",
+     {"view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom"]},
+      "eye": PT, "target": PT, "up": PT, "fit": {"type": "boolean"},
+      "ortho": {"type": "boolean", "description": "orthographic projection"}}),
+    ("screenshot", t_screenshot,
+     "Take a PNG of exactly what the viewer shows (camera, section, notes). Falls back to a Sculta render if no viewer tab is open.",
+     {"width": {"type": "integer"}, "height": {"type": "integer"},
+      "labels": {"type": "boolean", "description": "draw note/measure labels (default true)"}, "design": DES}),
+    ("get_notes", t_get_notes,
+     "Notes the user left by clicking on the model: point (mm, Sculta frame), surface normal, part, text, design revision.",
+     {"design": DES, "status": {"type": "string", "enum": ["open", "resolved", "all"]}}),
+    ("resolve_note", t_resolve_note, "Mark a user note as done, with a short reply shown to the user.",
+     {"design": DES, "id": {"type": "string"}, "reply": {"type": "string"}}),
+    ("get_selection", t_get_selection,
+     "The point the user last clicked and the last measurement (two points and their distance, mm).", {}),
+    ("show_marker", t_show_marker, "Put a labelled marker at a point (mm, Sculta frame) to show the user something.",
+     {"point": PT, "label": {"type": "string"}, "clear": {"type": "boolean", "description": "remove earlier markers"}}),
+    ("clear_markers", t_clear_markers, "Remove the agent's markers.", {}),
+    ("set_section", t_set_section, "Cut the view with a section plane normal to x, y or z at offset mm; axis 'none' removes it.",
+     {"axis": {"type": "string", "enum": ["x", "y", "z", "none"]}, "offset": {"type": "number"},
+      "flip": {"type": "boolean"}}),
+    ("set_parts", t_set_parts, "Show only the named parts (null shows all). ghost=true draws hidden parts transparent.",
+     {"visible": {"type": ["array", "null"], "items": {"type": "string"}}, "ghost": {"type": "boolean"}}),
+    ("rebuild", t_rebuild, "Rebuild a design now and return the Sculta report (the watcher also rebuilds on save).",
+     {"design": DES}),
+]
+REQUIRED = {"resolve_note": ["id"], "show_marker": ["point"]}
+TOOL_FN = {n: f for n, f, _, _ in TOOLS}
+
+
+def mcp_handle(msg: dict):
+    mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if mid is None:
+        return None  # notification
+    try:
+        if method == "initialize":
+            result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                      "capabilities": {"tools": {"listChanged": False}},
+                      "serverInfo": {"name": "sculta-studio", "version": "0.1.0"},
+                      "instructions": "Live viewer for Sculta designs in " + str(DESIGNS) +
+                                      ". Points are in mm, Sculta frame (Z up). Read the user's notes with get_notes, "
+                                      "look with set_view/screenshot, resolve notes after fixing them."}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": [{"name": n, "description": d,
+                                 "inputSchema": {"type": "object", "properties": props,
+                                                 **({"required": REQUIRED[n]} if n in REQUIRED else {})}}
+                                for n, _, d, props in TOOLS]}
+        elif method == "tools/call":
+            fn = TOOL_FN.get(params.get("name"))
+            if not fn:
+                raise ValueError(f"unknown tool {params.get('name')}")
+            try:
+                out = fn(params.get("arguments") or {})
+                content = out if isinstance(out, list) else [
+                    {"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1)}]
+                result = {"content": content, "isError": False}
+            except Exception as e:
+                result = {"content": [{"type": "text", "text": f"Hata: {e}"}], "isError": True}
+        elif method in ("resources/list", "prompts/list"):
+            result = {method.split("/")[0]: []}
+        else:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+    except Exception as e:
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}}
+
+
+# --------------------------------------------------------------------------- HTTP
+
+MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".glb": "model/gltf-binary", ".png": "image/png",
+        ".json": "application/json", ".svg": "image/svg+xml"}
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body=b"", ctype="application/json", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def _local_only(self):
+        # Refuse cross-site requests from other web pages (DNS rebinding / CSRF).
+        host = (self.headers.get("Host") or "").split(":")[0]
+        origin = self.headers.get("Origin")
+        if host not in ("127.0.0.1", "localhost"):
+            return False
+        if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._local_only():
+            return self._send(403, {"error": "forbidden"})
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        path = unquote(u.path)
+        try:
+            if path in ("/", "/index.html"):
+                return self._file(VIEWER / "index.html")
+            if path.startswith("/viewer/"):
+                f = (VIEWER / path[len("/viewer/"):]).resolve()
+                if VIEWER.resolve() in f.parents and f.is_file():
+                    return self._file(f)
+                return self._send(404, {"error": "not found"})
+            if path == "/events":
+                return self._sse()
+            if path == "/api/ping":
+                return self._send(200, {"ok": True, "app": "sculta-studio", "tabs": hub.count()})
+            if path == "/api/designs":
+                return self._send(200, {"designs": designs_list(), "current": current_design()})
+            if path == "/api/status":
+                name = q.get("design") or current_design()
+                return self._send(200, {"design": name, "build": builds.get(name)})
+            if path == "/api/history":
+                return self._send(200, {"history": history(q["design"])})
+            if path == "/api/notes":
+                return self._send(200, {"notes": load_notes(q["design"])})
+            if path.startswith("/model/") and path.endswith(".glb"):
+                name = path[len("/model/"):-4]
+                if "/" in name or "\\" in name or ".." in name:
+                    return self._send(400, {"error": "bad name"})
+                f = rev_glb(name, q["rev"]) if q.get("rev") else BUILD / f"{name}.glb"
+                if not f.exists():
+                    return self._send(404, {"error": "model not built", "build": builds.get(name)})
+                return self._file(f)
+            self._send(404, {"error": "not found"})
+        except Exception as e:
+            self._send(500, {"error": str(e)})
+
+    def do_POST(self):
+        if not self._local_only():
+            return self._send(403, {"error": "forbidden"})
+        path = urlparse(self.path).path
+        try:
+            body = self._json()
+        except Exception:
+            return self._send(400, {"error": "bad json"})
+        try:
+            if path == "/mcp":
+                if isinstance(body, list):
+                    out = [r for r in (mcp_handle(m) for m in body) if r]
+                else:
+                    out = mcp_handle(body)
+                if not out:
+                    return self._send(202, b"")
+                return self._send(200, out)
+            if path == "/api/cmd-result":
+                hub.resolve(body.get("id"), body)
+                return self._send(200, {"ok": True})
+            if path == "/api/state":
+                hub.state = body
+                return self._send(200, {"ok": True})
+            if path == "/api/pick":
+                body["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                hub.selection = {**hub.selection, **body}
+                return self._send(200, {"ok": True})
+            if path == "/api/notes":
+                name = body["design"]
+                note = {"id": uuid.uuid4().hex[:8], "status": "open", "text": body["text"],
+                        "point": body["point"], "normal": body.get("normal"), "part": body.get("part"),
+                        "camera": body.get("camera"), "rev": body.get("rev") or head_short(),
+                        "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+                with notes_lock:
+                    notes = load_notes(name)
+                    notes.append(note)
+                    save_notes(name, notes)
+                hub.broadcast({"type": "notes", "design": name})
+                return self._send(200, note)
+            if path == "/api/notes/delete":
+                name = body["design"]
+                with notes_lock:
+                    save_notes(name, [n for n in load_notes(name) if n["id"] != body["id"]])
+                hub.broadcast({"type": "notes", "design": name})
+                return self._send(200, {"ok": True})
+            if path == "/api/rebuild":
+                return self._send(200, t_rebuild({"design": body.get("design")}))
+            self._send(404, {"error": "not found"})
+        except Exception as e:
+            self._send(500, {"error": str(e)})
+
+    def do_DELETE(self):
+        self._send(200 if urlparse(self.path).path == "/mcp" else 404, b"")
+
+    def _file(self, f: Path):
+        self._send(200, f.read_bytes(), MIME.get(f.suffix, "application/octet-stream"))
+
+    def _sse(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        q = hub.add()
+        try:
+            self.wfile.write(b": hello\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    msg = q.get(timeout=15)
+                    data = json.dumps(msg, ensure_ascii=False)
+                    self.wfile.write(f"data: {data}\n\n".encode())
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            hub.remove(q)
+            self.close_connection = True
+
+
+def main():
+    if not Path(SCULTA).exists():
+        sys.exit(f"Sculta not found: {SCULTA} (set sculta_exe in studio/config.json or SCULTA_EXE)")
+    srv = ThreadingHTTPServer((HOST, PORT), H)
+    srv.daemon_threads = True
+    threading.Thread(target=builds.watch, daemon=True).start()
+    log("Sculta Studio on", URL, "| designs:", DESIGNS)
+    if "--open" in sys.argv:
+        webbrowser.open(URL)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

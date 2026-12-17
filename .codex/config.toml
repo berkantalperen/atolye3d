@@ -1,0 +1,5 @@
+[mcp_servers.sculta-studio]
+command = "C:/Users/berka/AppData/Local/Programs/Python/Python314/python.exe"
+args = ["C:/Users/berka/Desktop/sculta-studio/studio/mcp_stdio.py"]
+startup_timeout_sec = 20
+tool_timeout_sec = 60
