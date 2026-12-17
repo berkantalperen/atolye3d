@@ -34,6 +34,7 @@ Sadece Python 3 standart kütüphanesi ve Sculta gerekir. three.js tarayıcıda 
 | Delikler | yan panelde tüm delik/silindirler çaplarına göre gruplu; tıklayınca modelde işaretlenir |
 | ✎ İşaretle (I) / L | modelin üstüne çizerek göster: **L** basılıyken fare lazer olur, ya da İşaretle modunda sürükle. Her çizim numaralı bir işaret (✎1, ✎2 …) olarak modelde kalır; Claude yolu, üzerinden geçtiği parça/delik/yüzeyleri ve çevrelenen bölgenin içini okur. "✎2'yi incelt" demen yeterli. |
 | Not (N) | noktaya tıkla, yaz (Ctrl+Enter). Not; nokta, normal, parça, altındaki delik/yüzey, kamera ve git sürümüyle saklanır |
+| Gizle | seçili parçaları gizle (🙈 düğmesi ya da **H**), **Shift+H** hepsini göster; seçilen parça Parçalar listesinde turuncu görünür, listedeki ada tıklamak da o parçayı seçer |
 | Montaj | parça listesi (renk, gizle, "yalnız", tıklayınca vurgula), Renkler (parça başına renk), Patlat kaydırıcısı |
 | 🎬 Hareket | betikteki sayısal bir parametreyi tarayarak (ör. `open_deg` 0→90) hareket gösterir: sunucu her kareyi Sculta ile derler (yumuşak hızlanma), görüntüleyici oynatır. Oynat/duraklat (Boşluk), zaman çubuğu, hız, ileri-geri döngü. Betikte `# @anim open_deg 0 90 2.5s ease-in-out` satırları hazır hareket düğmesi olur. |
 | Görüntü modu (D) | Gölgeli + kenar, Gölgeli, Render (yumuşak gölge + ortam perdelemesi), Tel kafes, X-ray |
@@ -49,7 +50,7 @@ Tüm koordinatlar **mm, Sculta çerçevesi (Z yukarı)**; "Ön" görünüm +Y y�
 `list_designs`, `open_design`, `get_status`, `get_features`, `set_layout`, `set_view`, `set_display`, `set_section`,
 `set_parts`, `compare`, `screenshot`, `annotate`, `clear_annotations`, `show_panel`, `close_panel`, `wait_for_user`,
 `get_gestures`, `clear_gestures`, `get_pointer`, `get_notes`, `resolve_note`, `get_selection`, `eval_js`, `rebuild`. Ayrıntılar `AGENTS.md` içinde.
-Birden çok tarayıcı sekmesi açıksa komutlar en son dokunulan sekmeye gider.
+Birden çok sekme açıksa ajan komutları kullanıcının o an baktığı (görünür, odaklı) sekmeye gider; ajan ekranda bir şey yaptığında altta mor bir bildirim çıkar.
 
 ## Ajanlara bağlama
 

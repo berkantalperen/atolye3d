@@ -88,3 +88,7 @@ dialog menu { display:flex; justify-content:flex-end; gap:6px; margin:0; padding
 #animPop .row { display:flex; align-items:center; gap:6px; margin:5px 0; flex-wrap:wrap; }
 #animPop input[type=number] { width:70px; font:inherit; }
 #animPop select { max-width:280px; }
+#parts .part.sel { background:#fff1e0; border-radius:4px; }
+#parts .part.sel .nm { font-weight:600; color:#c25e00; }
+#toast { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:rgba(138,63,252,.92); color:#fff; padding:5px 14px; border-radius:16px; font-size:13px; opacity:0; transition:opacity .25s; pointer-events:none; z-index:20; }
+#toast.on { opacity:1; }

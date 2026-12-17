@@ -310,7 +310,8 @@ class Hub:
         self.selection: dict = {}     # last pick / measurement
         self.current = CFG.get("default_design")
         self.tabs: dict[str, queue.Queue] = {}  # tab id -> queue
-        self.active = None                       # tab the user touched last; commands go there
+        self.active = None                       # tab the user is looking at; commands go there
+        self.tabinfo: dict[str, dict] = {}       # tab -> {visible, focused, t}
         self.events: list[dict] = []             # what the user did in the viewer, newest last
         self.gestures: list[dict] = []           # laser-pointer marks, numbered per design (kept in build/gestures.json)
         try:
@@ -337,8 +338,9 @@ class Hub:
             for t, tq in list(self.tabs.items()):
                 if tq is q:
                     del self.tabs[t]
+                    self.tabinfo.pop(t, None)
                     if self.active == t:
-                        self.active = next(reversed(self.tabs), None)
+                        self.active = self.target_tab()
 
     def event(self, ev: dict):
         with self.cond:
@@ -363,10 +365,27 @@ class Hub:
     def save_gestures(self):
         (BUILD / "gestures.json").write_text(json.dumps(self.gestures, ensure_ascii=False), encoding="utf-8")
 
-    def touch(self, tab):
+    def touch(self, tab, visible=None, focused=None):
+        """Remember which tab the user is looking at; agent commands go to the best one (see target_tab)."""
         with self.lock:
-            if tab in self.tabs:
-                self.active = tab
+            if tab not in self.tabs:
+                return
+            info = self.tabinfo.setdefault(tab, {"visible": True, "focused": False, "t": 0})
+            if visible is not None:
+                info["visible"] = bool(visible)
+            if focused is not None:
+                info["focused"] = bool(focused)
+            if visible is None or visible or focused:
+                info["t"] = time.time()
+            self.active = self.target_tab()
+
+    def target_tab(self):
+        # focused and visible first, then visible, then anything; newest interaction wins a tie
+        live = [(t, self.tabinfo.get(t, {"visible": True, "focused": False, "t": 0})) for t in self.tabs]
+        if not live:
+            return None
+        live.sort(key=lambda x: (x[1]["visible"] and x[1]["focused"], x[1]["visible"], x[1]["t"]), reverse=True)
+        return live[0][0]
 
     def count(self):
         with self.lock:
@@ -505,7 +524,8 @@ def t_set_view(a):
 
 
 def t_screenshot(a):
-    params = _vp(a, {"width": a.get("width"), "height": a.get("height"), "labels": a.get("labels", True)})
+    params = _vp(a, {"width": a.get("width"), "height": a.get("height"), "labels": a.get("labels", True),
+                     **{k: a[k] for k in ("view", "eye", "target", "up", "fit", "zoom") if k in a}})
     try:
         res = hub.call("screenshot", params, timeout=40)
         png = base64.b64decode(res["png"].split(",", 1)[1])
@@ -687,7 +707,7 @@ TOOLS = [
      "Show 1-4 viewports side by side, e.g. variants or revisions to compare. viewports: [{design, rev?, label?, view?, display?}]. sync=true links cameras.",
      {"count": {"type": "integer"}, "viewports": {"type": "array", "items": {"type": "object"}}, "sync": {"type": "boolean"}}),
     ("set_view", t_set_view,
-     "Move a viewport camera: preset view (iso, front, back, left, right, top, bottom) or eye/target in mm (Sculta frame, Z up). fit frames the model, zoom>1 moves closer.",
+     "Move the user's camera (they see it move; only when you want to show them something, not for your own screenshots): preset view (iso, front, back, left, right, top, bottom) or eye/target in mm (Sculta frame, Z up). fit frames the model, zoom>1 moves closer.",
      {"view": {"type": "string", "enum": list(["iso", "front", "back", "left", "right", "top", "bottom"])},
       "eye": PT, "target": PT, "up": PT, "fit": {"type": "boolean"}, "zoom": {"type": "number"},
       "ortho": {"type": "boolean"}, "viewport": VP}),
@@ -702,8 +722,11 @@ TOOLS = [
     ("compare", t_compare, "Overlay another revision of the same design as an orange ghost (rev sha, 'live' for the working copy, null to remove).",
      {"rev": {"type": ["string", "null"]}, "viewport": VP}),
     ("screenshot", t_screenshot,
-     "PNG of what the viewer shows (all viewports in a grid, or one with viewport=i), with labels. Falls back to a Sculta render if no viewer is open.",
-     {"width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean"}, "viewport": VP, "design": DES}),
+     "PNG of what the viewer shows (all viewports in a grid, or one with viewport=i), with labels. Give view/eye/target/fit/zoom to shoot "
+     "from another angle WITHOUT moving the user's camera (prefer this over set_view for your own shots). Falls back to a Sculta render if no viewer is open.",
+     {"width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean"}, "viewport": VP, "design": DES,
+      "view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom"]}, "eye": PT, "target": PT, "up": PT,
+      "fit": {"type": "boolean"}, "zoom": {"type": "number"}}),
     ("annotate", t_annotate, "Draw dimension lines, circles, labels, arrows or polylines on the model (shown in purple, listed in the side panel).",
      {"items": {"type": "array", "items": ITEM}, "clear": {"type": "boolean", "description": "remove earlier agent annotations first"}, "viewport": VP}),
     ("clear_annotations", t_clear_annotations, "Remove the agent's annotations from a viewport.", {"viewport": VP}),
@@ -906,7 +929,7 @@ class H(BaseHTTPRequestHandler):
                 hub.resolve(body.get("id"), body)
                 return self._send(200, {"ok": True})
             if path == "/api/active":
-                hub.touch(body.get("tab"))
+                hub.touch(body.get("tab"), body.get("visible"), body.get("focused"))
                 return self._send(200, {"ok": True})
             if path == "/api/state":
                 hub.touch(body.get("tab"))

@@ -770,8 +770,13 @@ class Viewport {
     this.setSelection(sel);
     if (app.mode === 'measure' && sel.length === 2) this.saveMeasure();
   }
+  hideSelected() {
+    const parts = [...new Set((this.selection || []).map((x) => x.info.part))]; if (!parts.length) return;
+    parts.forEach((n) => this.hidden.add(n)); this.setSelection([]); this.applyDisplay(); app.refreshSide(); app.pushState();
+  }
   setSelection(sel) {
     this.selection = sel;
+    if (app.active === this) app.markPartsInList();
     this.selGroup.clear();
     sel.forEach((it) => this.drawSel(this.selGroup, it, 0xff8a00, 0.5));
     this.selResult = measureEntities(sel);
@@ -1007,7 +1012,10 @@ class Viewport {
         let owner = o; for (let q = o; q && q !== sc; q = q.parent) if (q.name) { owner = q; break; }
         o.castShadow = o.receiveShadow = true;
         if (this.display.partColors) { o.material = o.material.clone(); o.material.color.set(PALETTE[Math.max(0, names.indexOf(owner.name)) % PALETTE.length]); }
+        o.material = o.material.clone(); o.userData.anim = true;
         o.material.clippingPlanes = on ? [this.clip] : null;
+        if (this.display.mode === 'xray') Object.assign(o.material, { transparent: true, opacity: 0.28, depthWrite: false });
+        if (this.display.mode === 'wire') o.material.wireframe = true;
         if (this.hidden.has(owner.name)) o.visible = false;
       });
       group.add(sc);
@@ -1081,14 +1089,34 @@ class Viewport {
   }
 
   // ---------------------------------------------------------------- screenshot
-  snapshot(w, h, withLabels = true) {
+  poseCamera(p) {
+    // a copy of the camera placed like setView(p) would, so the user's own view is not touched
+    const cam = this.camera.clone(), center = this.box.isEmpty() ? new THREE.Vector3() : this.box.getCenter(new THREE.Vector3());
+    const r = this.size / 2 || 0.05, fov = THREE.MathUtils.degToRad(this.persp.fov / 2);
+    const target = p.target ? fromS(p.target) : (p.view || p.fit ? center : this.controls.target.clone());
+    let dir, dist;
+    if (p.eye) { const eye = fromS(p.eye); dir = eye.clone().sub(target).normalize(); dist = eye.distanceTo(target); }
+    else if (p.view) dir = dirFromS(VIEWS[p.view] || VIEWS.iso).normalize();
+    else dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    if (!dist || p.fit) dist = r / Math.sin(fov) * 1.08;
+    if (p.zoom) dist /= p.zoom;
+    let up = p.up ? dirFromS(p.up) : new THREE.Vector3(0, 1, 0);
+    if (!p.up && Math.abs(dir.y) > 0.99) up = dirFromS([0, 1, 0]);
+    cam.up.copy(up); cam.position.copy(target).add(dir.multiplyScalar(dist)); cam.lookAt(target);
+    if (cam.isOrthographicCamera) { cam.userData.halfH = dist * Math.tan(fov); cam.zoom = 1; }
+    return cam;
+  }
+  snapshot(w, h, withLabels = true, pose = null) {
     const w0 = this.el.clientWidth, h0 = this.el.clientHeight, pr = this.renderer.getPixelRatio();
+    const realCam = this.camera;
+    if (pose && (pose.view || pose.eye || pose.target || pose.fit || pose.zoom)) this.camera = this.poseCamera(pose);
     const SS = Math.max(1, Math.min(2, Math.floor(4096 / Math.max(w, h))));  // render 2x and scale down for clean edges
     this.renderer.setPixelRatio(SS); this.renderer.setSize(w, h, false);
-    this.persp.aspect = w / h; this.persp.updateProjectionMatrix();
-    const hh = this.ortho.userData.halfH || 0.1; this.ortho.left = -hh * w / h; this.ortho.right = hh * w / h; this.ortho.updateProjectionMatrix();
+    const C = this.camera;
+    if (C.isPerspectiveCamera) { C.aspect = w / h; C.updateProjectionMatrix(); }
+    else { const hh = C.userData.halfH || this.ortho.userData.halfH || 0.1; Object.assign(C, { left: -hh * w / h, right: hh * w / h, top: hh, bottom: -hh }); C.updateProjectionMatrix(); }
     this.composer?.setSize(w, h);
-    if (this.composer && this.composer.userData.camera === this.camera) this.composer.render(); else this.renderer.render(this.scene, this.camera);
+    if (this.composer && this.composer.userData.camera === C) this.composer.render(); else this.renderer.render(this.scene, C);
     const out = el('canvas'); out.width = w; out.height = h;
     const g = out.getContext('2d'); g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high'; g.drawImage(this.renderer.domElement, 0, 0, w, h);
     if (withLabels) {
@@ -1102,6 +1130,7 @@ class Viewport {
         g.fillStyle = cs.color; g.fillText(t, x - tw / 2 + 5, y);
       }
     }
+    this.camera = realCam;
     this.renderer.setPixelRatio(pr); this.resize();
     if (w0 && h0) this.render();
     return out;
@@ -1213,7 +1242,16 @@ const app = {
       const col = v.display.partColors ? PALETTE[i % PALETTE.length] : mesh?.userData.baseColor.getHex() ?? 0xcccccc;
       const row = el('div', 'part', `<input type="checkbox" ${v.hidden.has(p.name) ? '' : 'checked'}><span class="sw" style="background:#${col.toString(16).padStart(6, '0')}"></span><span class="nm" title="Vurgula">${esc(p.name)}</span><button title="Yalnız bunu göster">yalnız</button>`);
       row.querySelector('input').onchange = (e) => { e.target.checked ? v.hidden.delete(p.name) : v.hidden.add(p.name); v.applyDisplay(); this.pushState(); };
-      row.querySelector('.nm').onclick = () => v.flashPart(p.name);
+      row.dataset.part = p.name;
+      row.querySelector('.nm').onclick = (e) => {
+        // clicking a name selects that part (Shift adds), like clicking it in the view with the Parça filter
+        const it = { key: 'p:' + p.name, info: { type: 'part', part: p.name, size: [0, 0, 0] }, draw: { part: p.name }, anchor: toS(new THREE.Box3().setFromObject(p).getCenter(new THREE.Vector3())), geom: { kind: 'body', pts: [] } };
+        const bb = new THREE.Box3().setFromObject(p), a = toS(bb.min), b = toS(bb.max);
+        it.info.size = a.map((x, i) => +Math.abs(b[i] - x).toFixed(2)); it.info.bbox = { min: a.map((x, i) => +Math.min(x, b[i]).toFixed(2)), max: a.map((x, i) => +Math.max(x, b[i]).toFixed(2)) };
+        const cur = v.selection || [];
+        v.setSelection(e.shiftKey ? (cur.some((x) => x.key === it.key) ? cur.filter((x) => x.key !== it.key) : [...cur, it]) : [it]);
+        v.flashPart(p.name);
+      };
       row.querySelector('button').onclick = () => v.setParts({ visible: v.hidden.size === v.parts.length - 1 && !v.hidden.has(p.name) ? null : [p.name] });
       pb.appendChild(row);
     });
@@ -1228,6 +1266,7 @@ const app = {
       fb.appendChild(d);
     });
     if (!fb.children.length) fb.innerHTML = '<span class="muted">yok</span>';
+    this.markPartsInList();
     $('#report').textContent = v.build.report || v.build.error || '';
   },
   showSelection() {
@@ -1236,10 +1275,19 @@ const app = {
     if (!sel.length) { box.innerHTML = '<span class="muted">Seç (S) ya da Ölç (M) ile bir öğeye tıkla.</span>'; return; }
     box.innerHTML = `<ol class="list">${sel.map((x) => `<li>${v.selDescribe(x)}</li>`).join('')}</ol>` +
       (R ? `<div class="result"><b>${esc(R.title)}</b>${R.lines.map((l) => `<div class="meta">${esc(l)}</div>`).join('')}</div>` : '') +
-      `<div class="selbtns"><button id="sbMeasure" title="Ölçüyü modele ve Ölçüler listesine ekle">📏 Ölçüyü kaydet</button><button id="sbMark" title="Claude'a numaralı işaret olarak gönder">✎ İşaret yap</button><button id="sbClear">Temizle</button></div>`;
+      `<div class="selbtns"><button id="sbMeasure" title="Ölçüyü modele ve Ölçüler listesine ekle">📏 Ölçüyü kaydet</button><button id="sbMark" title="Claude'a numaralı işaret olarak gönder">✎ İşaret yap</button>` +
+      `<button id="sbHide" title="Seçili parçaları gizle (H) · Shift+H hepsini göster">🙈 Gizle</button><button id="sbOnly" title="Yalnız seçili parçaları göster">Yalnız bunlar</button><button id="sbClear">Temizle</button></div>`;
+    $('#sbHide').onclick = () => v.hideSelected();
+    $('#sbOnly').onclick = () => v.setParts({ visible: [...new Set(sel.map((x) => x.info.part))] });
     $('#sbMeasure').onclick = () => v.saveMeasure();
     $('#sbMark').onclick = () => v.markSelection();
     $('#sbClear').onclick = () => v.setSelection([]);
+  },
+  markPartsInList() {
+    const v = this.active, names = new Set((v?.selection || []).map((x) => x.info.part));
+    let first = null;
+    document.querySelectorAll('#parts .part').forEach((row) => { const on = names.has(row.dataset.part); row.classList.toggle('sel', on); if (on && !first) first = row; });
+    first?.scrollIntoView({ block: 'nearest' });
   },
   setMode(m) {
     this.mode = m; this.viewports.forEach((v) => { v.pending = []; v.drawOverlay(); });
@@ -1282,7 +1330,7 @@ const app = {
   },
 
   // ---- state for the server/agent
-  touch() { api('/api/active', { tab: TAB }); },
+  touch() { api('/api/active', { tab: TAB, visible: !document.hidden, focused: document.hasFocus() }); },
   pushState() {
     clearTimeout(this._st);
     this._st = setTimeout(() => {
@@ -1392,6 +1440,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'enter' && v.selection?.length) v.markSelection();
   else if (k === ' ' || e.code === 'Space') { if (v.anim) { e.preventDefault(); $('.ap', v.animBar).click(); } } else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
   else if (k === 'i') app.setMode('point');
+  else if (k === 'h') { if (e.shiftKey) v.setParts({ visible: null }); else v.hideSelected(); }
   else if (k === 's') { if (app.mode === 'select' || app.mode === 'measure') { const fs = ['auto', 'face', 'edge', 'vertex', 'part']; app.selFilter = fs[(fs.indexOf(app.selFilter) + 1) % fs.length]; $('#sfilter').value = app.selFilter; app.viewports.forEach((x) => { x.hoverGroup.clear(); x._hoverSelKey = null; }); } else app.setMode('select'); }
   else if (k === 'f') v.setView({ fit: true }); else if (k === 'o') $('#ortho').click();
   else if (k === 'd') { const ms = ['shaded', 'plain', 'render', 'wire', 'xray']; v.setDisplay({ mode: ms[(ms.indexOf(v.display.mode) + 1) % ms.length] }); }
@@ -1403,15 +1452,17 @@ window.addEventListener('keyup', (e) => {
   app.viewports.forEach((v) => { if (v.stroke) v.endStroke(); v.controls.enabled = app.mode !== 'point'; });
 });
 window.addEventListener('focus', () => app.touch());
+window.addEventListener('blur', () => app.touch());
+setInterval(() => app.touch(), 5000);  // keeps the server's idea of the watched tab fresh
 document.addEventListener('visibilitychange', () => { if (!document.hidden) app.touch(); });
 
 // ---------- screenshots
-function screenshotAll({ width, height, labels = true, viewport }) {
+function screenshotAll({ width, height, labels = true, viewport, ...pose }) {
   const vs = viewport != null ? [app.vp({ viewport })] : app.viewports;
   const box = viewport != null ? vs[0].el : app.grid;
   const W = width || box.clientWidth, H = height || box.clientHeight;
   if (vs.length === 1) {
-    const c = vs[0].snapshot(W, H, labels);
+    const c = vs[0].snapshot(W, H, labels, pose);
     return { png: c.toDataURL('image/png'), width: W, height: H, viewports: [vs[0].summary()] };
   }
   const cols = 2, rows = vs.length > 2 ? 2 : 1, cw = Math.floor(W / cols), ch = Math.floor(H / rows);
@@ -1419,7 +1470,7 @@ function screenshotAll({ width, height, labels = true, viewport }) {
   const g = out.getContext('2d'); g.fillStyle = '#d8dce1'; g.fillRect(0, 0, out.width, out.height);
   vs.forEach((v, i) => {
     const x = (i % cols) * cw, y = Math.floor(i / cols) * ch;
-    g.drawImage(v.snapshot(cw - 4, ch - 4, labels), x + 2, y + 2);
+    g.drawImage(v.snapshot(cw - 4, ch - 4, labels, pose), x + 2, y + 2);
     g.font = '600 13px Segoe UI, sans-serif'; const t = `${i}: ${v.title()}`, tw = g.measureText(t).width + 12;
     g.fillStyle = 'rgba(255,255,255,0.92)'; g.fillRect(x + 8, y + 8, tw, 22); g.fillStyle = '#1d232a'; g.fillText(t, x + 14, y + 23);
   });
@@ -1456,6 +1507,10 @@ const COMMANDS = {
   eval: async (p) => { const r = await new AsyncFunction('app', 'THREE', 'vp', 'helpers', p.code)(app, THREE, app.active, { toS, fromS, dirS, dirFromS }); return r === undefined ? null : JSON.parse(JSON.stringify(r)); },
 };
 
+function toast(text) {
+  let t = $('#toast'); if (!t) { t = el('div'); t.id = 'toast'; document.body.appendChild(t); }
+  t.textContent = '🤖 ' + text; t.classList.add('on'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('on'), 1600);
+}
 async function refreshDesigns() {
   const r = await api('/api/designs'); app.designs = r.designs || []; app.fillDesigns(); return r;
 }
@@ -1479,6 +1534,9 @@ function connect() {
       refreshDesigns();
     } else if (m.type === 'cmd') {
       let res;
+      const shown = { set_view: 'kamerayı çeviriyor', open_design: 'tasarım açıyor', layout: 'düzeni değiştiriyor', section: 'kesit alıyor', display: 'görünümü değiştiriyor',
+        anim: 'hareket oynatıyor', parts: 'parçaları gizliyor/gösteriyor', compare: 'sürüm karşılaştırıyor', eval: 'arayüzde kod çalıştırıyor', screenshot: 'ekran görüntüsü alıyor' }[m.action];
+      if (shown) toast(`Claude ${shown}`);
       try { const fn = COMMANDS[m.action]; if (!fn) throw new Error('bilinmeyen komut ' + m.action); res = { ok: true, result: await fn(m.params || {}) }; }
       catch (e) { res = { ok: false, error: String(e.message || e) }; }
       api('/api/cmd-result', { id: m.id, ...res });
