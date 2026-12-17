@@ -97,6 +97,18 @@ class Viewport {
       if (!down || e.button !== 0 || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
       down = null; this.onClick(e);
     });
+    // laser pointer: drag in "İşaretle" mode, or hold L and move; plus a throttled hover stream
+    this.strokes = []; this.stroke = null; this._hoverT = 0;
+    this.canvas.addEventListener('pointerdown', (e) => { if (app.mode === 'point' && e.button === 0) { this.canvas.setPointerCapture(e.pointerId); this.startStroke(e, 'çizim'); } });
+    this.canvas.addEventListener('pointermove', (e) => {
+      app.hoverVp = this;
+      if (!this.stroke && app.laserKey) this.startStroke(e, 'lazer');
+      if (this.stroke) return this.addStrokePoint(e);
+      const now = performance.now();
+      if (now - this._hoverT > 150) { this._hoverT = now; this.hover(e); }
+    });
+    this.canvas.addEventListener('pointerup', () => { if (this.stroke && this.stroke.kind === 'çizim') this.endStroke(); });
+    this.canvas.addEventListener('pointerleave', () => { if (this.stroke?.kind === 'lazer') this.endStroke(); api('/api/pointer', { design: this.design, viewport: this.idx, point: null }); });
     new ResizeObserver(() => this.resize()).observe(this.el);
   }
 
@@ -125,7 +137,7 @@ class Viewport {
     if (changed) { this.hidden = new Set(); this.measures = this.measures.filter((m) => m.by === 'agent' && m.design === design); this.highlights = []; this.compareRev = null; }
     app.fillDesigns(this);
     await this.refreshHistory();
-    await Promise.all([this.refreshStatus(), this.loadNotes(), this.loadFeatures()]);
+    await Promise.all([this.refreshStatus(), this.loadNotes(), this.loadFeatures(), this.loadGestures()]);
     await this.load({ keepCamera: keepCamera ?? (!changed && !!this.model) });
     if (this.compareRev) await this.setCompare(this.compareRev);
     if (app.active === this) app.refreshSide();
@@ -148,7 +160,7 @@ class Viewport {
       o.userData.owner = owner; o.userData.part = owner.name || 'model';
       const edges = new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 32), new THREE.LineBasicMaterial({ color: 0x2a3038, transparent: true, opacity: 0.35 }));
       edges.userData.isEdge = true; o.userData.edges = edges; o.add(edges);
-      const cap = new THREE.Mesh(o.geometry, new THREE.MeshBasicMaterial({ color: 0xc8503c, side: THREE.BackSide }));
+      const cap = new THREE.Mesh(o.geometry, new THREE.MeshBasicMaterial({ color: 0xc8503c, side: THREE.BackSide, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 }));
       cap.userData.isCap = true; cap.visible = false; o.add(cap);
     });
     m.updateMatrixWorld(true);
@@ -214,7 +226,7 @@ class Viewport {
     const { mode, partColors } = this.display, on = this.section.axis !== 'none';
     const render = mode === 'render';
     this.renderer.shadowMap.enabled = render; this.ground.visible = render;
-    if (this.grid) this.grid.visible = !render;
+    if (this.grid) this.grid.visible = !render && !on;
     this.scene.background.set(render ? 0xf4f5f7 : 0xeef0f2);
     this.sun.castShadow = render; this.sun.intensity = render ? 2.2 : 1.4; this.hemi.intensity = render ? 0.35 : 0.6;
     this.renderer.toneMappingExposure = render ? 0.95 : 0.8;
@@ -286,14 +298,21 @@ class Viewport {
     if (!rev) { app.pushState(); return { compare: null }; }
     const url = `/model/${encodeURIComponent(this.design)}.glb?` + (rev === 'live' ? `v=${Date.now()}` : `rev=${rev}`);
     const g = (await loader.loadAsync(url)).scene;
+    const sig = (o) => { const a = o.geometry.attributes.position.array; let h = 0; for (let i = 0; i < a.length; i++) h += a[i] * ((i % 7) + 1); return a.length + ':' + h.toFixed(7); };
+    const ownerName = (o, root) => { for (let p = o; p && p !== root; p = p.parent) if (p.name) return p.name; return ''; };
+    const same = new Set(this.meshes().map((o) => o.userData.part + '|' + sig(o)));
+    g.updateMatrixWorld(true);
+    let changed = 0;
     g.traverse((o) => {
       if (!o.isMesh) return;
-      o.material = new THREE.MeshBasicMaterial({ color: 0xe8590c, transparent: true, opacity: 0.18, depthWrite: false });
+      if (same.has(ownerName(o, g) + '|' + sig(o))) { o.visible = false; return; }
+      changed++;
+      o.material = new THREE.MeshBasicMaterial({ color: 0xe8590c, transparent: true, opacity: 0.18, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
       o.add(new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 32), new THREE.LineBasicMaterial({ color: 0xe8590c, transparent: true, opacity: 0.8 })));
     });
     this.ghostObj = g; this.world.add(g);
     app.pushState();
-    return { compare: rev };
+    return { compare: rev, changed_meshes: changed };
   }
 
   // ---------------------------------------------------------------- camera
@@ -352,7 +371,7 @@ class Viewport {
       if (flip) { n.negate(); c = -c; }
       this.clip.set(n, c);
     }
-    this.applyDisplay();
+    this.applyDisplay(); this.drawOverlay();
     if (app.active === this) app.syncToolbar();
     app.pushState();
     return this.section;
@@ -432,6 +451,79 @@ class Viewport {
     api('/api/pick', { design: this.design, viewport: this.idx, pick: hit });
   }
 
+  // ---------------------------------------------------------------- laser pointer
+  screenXY(e) { const r = this.canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+  hover(e) {
+    const h = this.pick({ clientX: e.clientX, clientY: e.clientY, altKey: true });
+    const key = h ? h.point.map(Math.round).join(',') : '';
+    if (key === this._hoverKey) return;
+    this._hoverKey = key;
+    api('/api/pointer', { design: this.design, viewport: this.idx, point: h?.point ?? null, part: h?.part, feature: h?.feature, normal: h?.normal });
+  }
+  startStroke(e, kind) {
+    this.stroke = { id: uid(), kind, scr: [], hits: [] };
+    this.addStrokePoint(e);
+  }
+  addStrokePoint(e) {
+    const st = this.stroke, xy = this.screenXY(e), last = st.scr[st.scr.length - 1];
+    if (last && Math.hypot(xy[0] - last[0], xy[1] - last[1]) < 4) return;
+    st.scr.push(xy);
+    st.hits.push(this.pick({ clientX: e.clientX, clientY: e.clientY, altKey: true }));
+    this.drawOverlay();
+  }
+  async loadGestures() {
+    const r = await api(`/api/gestures?design=${encodeURIComponent(this.design)}`);
+    this.strokes = (r.gestures || []).map((g) => ({ ...g, world: g.points }));
+    this.drawOverlay(); if (app.active === this) app.refreshSide();
+  }
+  async endStroke() {
+    const st = this.stroke; this.stroke = null;
+    if (!st) return;
+    const hits = st.hits.filter(Boolean);
+    if (st.scr.length < 2 && !hits.length) { this.drawOverlay(); return; }
+    const W = this.el.clientWidth, H = this.el.clientHeight;
+    let L = 0; for (let i = 1; i < st.scr.length; i++) L += Math.hypot(st.scr[i][0] - st.scr[i - 1][0], st.scr[i][1] - st.scr[i - 1][1]);
+    const a = st.scr[0], b = st.scr[st.scr.length - 1];
+    const closed = L > 120 && Math.hypot(a[0] - b[0], a[1] - b[1]) < Math.max(40, L * 0.15);
+    const parts = {}; hits.forEach((h) => (parts[h.part] = (parts[h.part] || 0) + 1));
+    const feats = {};
+    hits.forEach((h) => {
+      const f = h.feature; if (!f) return;
+      const k = f.type === 'cylinder' ? `${f.kind === 'bore' ? 'delik' : 'silindir'} Ø${f2(f.diameter)} @ ${fmtS(f.center)}` : `düzlem ${f.orientation} @ ${f1(f.offset)}`;
+      feats[k] = (feats[k] || 0) + 1;
+    });
+    let enclosed = null;
+    if (closed) {
+      const inside = (p) => { let c = false; for (let i = 0, j = st.scr.length - 1; i < st.scr.length; j = i++) { const [xi, yi] = st.scr[i], [xj, yj] = st.scr[j]; if ((yi > p[1]) !== (yj > p[1]) && p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi) c = !c; } return c; };
+      const proj = (pS) => { const v = fromS(pS).project(this.camera); return [(v.x + 1) / 2 * W, (1 - v.y) / 2 * H]; };
+      const holes = (this.features.cylinders || []).filter((c) => inside(proj(c.center)))
+        .map((c) => `${c.kind === 'bore' ? 'delik' : 'silindir'} Ø${f2(c.diameter)} @ ${fmtS(c.center)}`);
+      const prts = {};
+      this.meshes().forEach((o) => {
+        const pos = o.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 400)), v = new THREE.Vector3();
+        let hit = 0, tot = 0;
+        for (let i = 0; i < pos.count; i += step) { v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld).project(this.camera); tot++; if (inside([(v.x + 1) / 2 * W, (1 - v.y) / 2 * H])) hit++; }
+        if (hit) prts[o.userData.part] = Math.max(prts[o.userData.part] || 0, +(hit / tot).toFixed(2));
+      });
+      enclosed = { holes_and_cylinders: holes, parts_inside: prts, note: 'parts_inside: part -> fraction of its vertices inside the loop (on screen)' };
+    }
+    const step = Math.max(1, Math.ceil(hits.length / 60));
+    const pts = hits.filter((_, i) => i % step === 0 || i === hits.length - 1).map((h) => h.point.map((x) => +x.toFixed(1)));
+    const box = pts.length ? [0, 1, 2].map((i) => [Math.min(...pts.map((p) => p[i])), Math.max(...pts.map((p) => p[i]))]) : null;
+    const g = { id: st.id, kind: st.kind, design: this.design, rev: this.rev || null, viewport: this.idx, closed,
+      shape: closed ? 'kapalı çevre (bir bölgeyi çevreledi)' : L < 40 ? 'nokta / kısa dokunuş' : 'çizgi / yol',
+      on_model: hits.length, off_model: st.hits.length - hits.length,
+      parts, features_touched: feats, enclosed, points: pts, bbox: box && { min: box.map((x) => x[0]), max: box.map((x) => x[1]) },
+      screen_path: st.scr.filter((_, i) => i % Math.max(1, Math.ceil(st.scr.length / 40)) === 0).map((p) => [+(p[0] / W).toFixed(3), +(p[1] / H).toFixed(3)]),
+      camera: this.camState() };
+    const tmp = { ...g, n: '…', world: pts }; this.strokes.push(tmp); this.drawOverlay();
+    const { n } = await api('/api/gesture', g);
+    tmp.n = n; await this.loadGestures();
+    $('#sel').innerHTML = `<b>✎${n}</b> ${esc(g.shape)}<br>${Object.entries(parts).map(([k, v]) => esc(k)).join(', ') || 'model dışı'}` +
+      (Object.keys(feats).length ? `<br>${Object.keys(feats).slice(0, 4).map(esc).join('<br>')}` : '') +
+      (enclosed?.holes_and_cylinders.length ? `<br>içinde: ${enclosed.holes_and_cylinders.length} delik/silindir` : '');
+  }
+
   // ---------------------------------------------------------------- measuring
   measureClick(hit) {
     const tool = app.mtool;
@@ -487,7 +579,11 @@ class Viewport {
       for (let i = 0; i <= 64; i++) { const t = i / 64 * Math.PI * 2; pts.push(add(c, add(mul(u, r * Math.cos(t)), mul(v, r * Math.sin(t))))); }
       line(pts, color); return add(c, mul(u, r));
     };
+    const cut = this.section.axis !== 'none';
+    const gone = (pS) => cut && this.clip.distanceToPoint(fromS(pS)) < -this.size * 0.002;
+    const anchors = (m) => m.type === 'circle' ? [m.center] : m.type === 'label' ? [m.point] : m.type === 'arrow' ? [m.to] : m.type === 'polyline' ? m.points : [m.a, m.b];
     const draw = (m, color, cls) => {
+      if (anchors(m).some(gone)) return;
       if (m.type === 'dist' || m.type === 'angle') { ball(m.a, color); ball(m.b, color); if (m.type === 'dist') line([m.a, m.b], color); lbl(mul(add(m.a, m.b), 0.5), m.text, cls); }
       else if (m.type === 'circle') { const at = ring(m.center, m.axis, m.r, color); ball(m.center, color, 0.6); lbl(at, m.text, cls); }
       else if (m.type === 'label') { ball(m.point, color); if (m.text) lbl(m.point, m.text, cls); }
@@ -499,12 +595,22 @@ class Viewport {
       } else if (m.type === 'polyline') { line(m.points, color); if (m.text) lbl(m.points[0], m.text, cls); }
     };
     this.notes.forEach((n, i) => {
-      if (n.status === 'resolved' && !app.showResolved) return;
+      if ((n.status === 'resolved' && !app.showResolved) || gone(n.point)) return;
       ball(n.point, n.status === 'open' ? 0xe0a100 : 0x1d8a4e);
       lbl(n.point, `${i + 1}. ${n.text.length > 40 ? n.text.slice(0, 38) + '…' : n.text}`, 'note ' + n.status);
     });
     this.measures.forEach((m) => draw(m, COLORS[m.by] ?? COLORS.user, m.by));
     this.highlights.forEach((m) => draw(m, COLORS.hl, 'hl'));
+    const ink = (ptsS, color) => {
+      if (ptsS.length > 1) {
+        const curve = new THREE.CatmullRomCurve3(ptsS.map(fromS));
+        const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, Math.min(400, ptsS.length * 4), s * 0.0035, 6, false),
+          new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.85 }));
+        tube.renderOrder = 12; ov.add(tube);
+      } else if (ptsS.length) ball(ptsS[0], color, 0.8);
+    };
+    this.strokes.forEach((g) => { ink(g.world, 0xff2d55); if (g.world.length) lbl(g.world[0], '✎' + g.n, 'ink'); });
+    if (this.stroke) ink(this.stroke.hits.filter(Boolean).map((h) => h.point), 0xff2d55);
     this.pending.forEach((h) => ball(h.point, COLORS.user, 0.8));
   }
   placeLabels() {
@@ -512,7 +618,9 @@ class Viewport {
     for (const l of this.labels) {
       const v = l.pos.clone().project(this.camera), vis = v.z < 1 && v.z > -1;
       l.el.style.display = vis ? '' : 'none';
-      l.el.style.left = (v.x + 1) / 2 * w + 'px'; l.el.style.top = (1 - v.y) / 2 * h + 'px';
+      const hw = l.el.offsetWidth / 2 + 4, x = Math.min(Math.max((v.x + 1) / 2 * w, hw), w - hw);
+      const y = Math.min(Math.max((1 - v.y) / 2 * h, l.el.offsetHeight * 1.3 + 4), h - 4);
+      l.el.style.left = x + 'px'; l.el.style.top = y + 'px';
     }
   }
   render() {
@@ -549,7 +657,8 @@ class Viewport {
       g.font = '13px Segoe UI, sans-serif'; g.textBaseline = 'middle';
       for (const l of this.labels) {
         const v = l.pos.clone().project(this.camera); if (v.z >= 1 || v.z <= -1) continue;
-        const x = (v.x + 1) / 2 * w, y = (1 - v.y) / 2 * h - 16, t = l.el.textContent, tw = g.measureText(t).width + 10, cs = getComputedStyle(l.el);
+        const t = l.el.textContent, tw = g.measureText(t).width + 10, cs = getComputedStyle(l.el);
+        const x = Math.min(Math.max((v.x + 1) / 2 * w, tw / 2 + 4), w - tw / 2 - 4), y = Math.min(Math.max((1 - v.y) / 2 * h - 16, 14), h - 14);
         g.fillStyle = 'rgba(255,255,255,0.94)'; g.fillRect(x - tw / 2, y - 10, tw, 20);
         g.strokeStyle = cs.borderColor; g.strokeRect(x - tw / 2, y - 10, tw, 20);
         g.fillStyle = cs.color; g.fillText(t, x - tw / 2 + 5, y);
@@ -638,6 +747,15 @@ const app = {
       ml.appendChild(li);
     });
     if (!v.measures.length) ml.innerHTML = '<span class="muted">Ölç (M) ile ekle. Çap için deliğin iç yüzüne tıkla.</span>';
+    // strokes
+    const il = $('#inks'); il.innerHTML = '';
+    v.strokes.forEach((g) => {
+      const li = el('li', '', `<button class="del" title="Sil">✕</button><b>✎${g.n}</b> ${esc(g.shape)}<div class="meta">${esc(Object.keys(g.parts).join(', ') || 'model dışı')}${g.read ? ' · Claude gördü' : ''}</div>`);
+      li.querySelector('.del').onclick = () => api('/api/gestures/clear', { design: v.design, ids: [g.id] });
+      li.onclick = (e) => { if (!e.target.classList.contains('del')) v.setView({ eye: g.camera.eye, target: g.camera.target, up: g.camera.up }); };
+      il.appendChild(li);
+    });
+    if (!v.strokes.length) il.innerHTML = '<span class="muted">L tuşunu basılı tutup fareyi gezdir ya da İşaretle modunda çiz.</span>';
     // notes
     const ol = $('#notes'); ol.innerHTML = '';
     v.notes.forEach((n, i) => {
@@ -679,7 +797,8 @@ const app = {
     document.querySelectorAll('#modes button[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
     const hint = { look: 'Sol tık: seç · sürükle: döndür · sağ tık: kaydır · tekerlek: yakınlaş · mm, Z yukarı',
       measure: { dist: 'Mesafe: iki nokta · köşe/kenara yapışır, Alt ile serbest', diam: 'Çap: deliğe/silindire tıkla · ya da kenarda 3 nokta', angle: 'Açı: iki yüzeye tıkla' }[this.mtool],
-      note: 'Not: modelde bir noktaya tıkla' }[m];
+      note: 'Not: modelde bir noktaya tıkla', point: 'İşaretle: modelin üstüne çiz, bir bölgeyi çevrele · her yerde L basılıyken fare lazer olur' }[m];
+    this.viewports.forEach((v) => (v.controls.enabled = m !== 'point'));
     this.viewports.forEach((v) => (v.hint.textContent = hint));
   },
 
@@ -772,6 +891,7 @@ $('#secFlip').onclick = () => { app.active.section.flip = !app.active.section.fl
 $('#compare').onchange = (e) => app.active.setCompare(e.target.value);
 $('#shot').onclick = () => { const a = el('a'); a.href = screenshotAll({}).png; a.download = `atolye3d-${Date.now()}.png`; a.click(); };
 $('#clearMeas').onclick = () => { app.active.measures = []; app.active.highlights = []; app.active.drawOverlay(); app.refreshSide(); app.pushState(); };
+$('#clearInk').onclick = () => api('/api/gestures/clear', { design: app.active.design });
 $('#showResolved').onclick = () => { app.showResolved = !app.showResolved; $('#showResolved').classList.toggle('on', app.showResolved); app.viewports.forEach((v) => v.drawOverlay()); app.refreshSide(); };
 const dlg = $('#noteDlg');
 dlg.addEventListener('close', async () => {
@@ -786,10 +906,17 @@ $('#noteText').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.
 window.addEventListener('keydown', (e) => {
   if (['TEXTAREA', 'INPUT', 'SELECT'].includes(e.target.tagName) || dlg.open) return;
   const k = e.key.toLowerCase(), v = app.active;
+  if (k === 'l') { if (!e.repeat) { app.laserKey = true; app.viewports.forEach((x) => (x.controls.enabled = false)); } return; }
   if (k === 'escape') app.setMode('look'); else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
+  else if (k === 'i') app.setMode('point');
   else if (k === 'f') v.setView({ fit: true }); else if (k === 'o') $('#ortho').click();
   else if (k === 'd') { const ms = ['shaded', 'plain', 'render', 'wire', 'xray']; v.setDisplay({ mode: ms[(ms.indexOf(v.display.mode) + 1) % ms.length] }); }
   else if ('1234'.includes(k)) v.setView({ view: ['iso', 'front', 'right', 'top'][+k - 1], fit: true });
+});
+window.addEventListener('keyup', (e) => {
+  if (e.key.toLowerCase() !== 'l') return;
+  app.laserKey = false;
+  app.viewports.forEach((v) => { if (v.stroke) v.endStroke(); v.controls.enabled = app.mode !== 'point'; });
 });
 window.addEventListener('focus', () => app.touch());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) app.touch(); });
@@ -859,6 +986,8 @@ function connect() {
         if (m.ok && v.compareRev === 'live') v.setCompare('live');
         if (v === app.active) app.refreshSide();
       }
+    } else if (m.type === 'gestures') {
+      app.viewports.filter((v) => v.design === m.design).forEach((v) => v.loadGestures());
     } else if (m.type === 'notes') {
       app.viewports.filter((v) => v.design === m.design).forEach((v) => v.loadNotes());
       refreshDesigns();

@@ -73,3 +73,4 @@ label.mini { display:flex; align-items:center; gap:4px; color:var(--muted); font
 dialog { border:1px solid var(--line); border-radius:8px; padding:12px; width:360px; }
 dialog textarea { width:100%; font:inherit; margin:8px 0; }
 dialog menu { display:flex; justify-content:flex-end; gap:6px; margin:0; padding:0; }
+.lbl.ink { border-color:#ff2d55; color:#ff2d55; font-weight:600; }

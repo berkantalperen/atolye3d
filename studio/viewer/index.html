@@ -31,6 +31,7 @@
       <option value="angle">Açı</option>
     </select>
     <button data-mode="note" title="Noktaya not bırak (N)">Not</button>
+    <button data-mode="point" title="Modelin üstüne çizerek göster (I) · her modda L basılıyken fare lazer olur">✎ İşaretle</button>
   </div>
   <span class="sep"></span>
   <div class="group" id="views">
@@ -80,6 +81,10 @@
   <section>
     <h3>Ölçüler <button id="clearMeas" class="tiny" title="Bu görünümdeki ölçüleri sil">temizle</button></h3>
     <ol id="meas" class="list"></ol>
+  </section>
+  <section>
+    <h3>İşaretler <button id="clearInk" class="tiny" title="İşaretleri sil">temizle</button></h3>
+    <ol id="inks" class="list"></ol>
   </section>
   <section>
     <h3>Notlar <button id="showResolved" class="tiny" title="Çözülenleri göster/gizle">çözülenler</button></h3>

@@ -242,6 +242,12 @@ class Hub:
         self.tabs: dict[str, queue.Queue] = {}  # tab id -> queue
         self.active = None                       # tab the user touched last; commands go there
         self.events: list[dict] = []             # what the user did in the viewer, newest last
+        self.gestures: list[dict] = []           # laser-pointer marks, numbered per design (kept in build/gestures.json)
+        try:
+            self.gestures = json.loads((BUILD / "gestures.json").read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        self.pointer: dict = {}                  # where the mouse is over the model right now
         self.seq = 0
         self.cond = threading.Condition()
 
@@ -283,6 +289,9 @@ class Hub:
                 if left <= 0:
                     return {"event": None, "info": f"{timeout:.0f} s içinde kullanıcıdan bir şey gelmedi."}
                 self.cond.wait(left)
+
+    def save_gestures(self):
+        (BUILD / "gestures.json").write_text(json.dumps(self.gestures, ensure_ascii=False), encoding="utf-8")
 
     def touch(self, tab):
         with self.lock:
@@ -461,6 +470,38 @@ def t_get_selection(a):
             "recent_events": hub.events[-10:]}
 
 
+def t_get_gestures(a):
+    name = a.get("design") or current_design()
+    with hub.lock:
+        gs = [g for g in hub.gestures if g["design"] == name and (a.get("all") or not g.get("read"))]
+        for g in gs:
+            g["read"] = True
+        hub.save_gestures()
+    hub.broadcast({"type": "gestures", "design": name})
+    slim = [{k: v for k, v in g.items() if k not in ("screen_path", "read")} for g in gs]
+    return {"design": name, "gestures": slim,
+            "info": "Kullanıcı bunları ✎n numarasıyla anar. İşi bitince clear_gestures ile sil."}
+
+
+def t_clear_gestures(a):
+    name = a.get("design") or current_design()
+    ids = a.get("ids")
+    nums = a.get("numbers")
+    with hub.lock:
+        hub.gestures = [g for g in hub.gestures if not (g["design"] == name and (
+            (ids is None and nums is None) or (ids and g["id"] in ids) or (nums and g["n"] in nums)))]
+        hub.save_gestures()
+    hub.broadcast({"type": "gestures", "design": name})
+    return {"ok": True}
+
+
+def t_get_pointer(a):
+    p = dict(hub.pointer)
+    if p.get("t"):
+        p["seconds_ago"] = round(time.time() - p.pop("t"), 1)
+    return p or {"info": "Fare henüz modelin üstünde değil."}
+
+
 def t_wait_for_user(a):
     return hub.wait_event(min(float(a.get("timeout", 90)), 110), a.get("types"))
 
@@ -564,7 +605,15 @@ TOOLS = [
     ("close_panel", t_close_panel, "Close one panel (id) or all panels.", {"id": {"type": "string"}}),
     ("wait_for_user", t_wait_for_user,
      "Block until the user does something in the viewer (presses a panel button, adds a note, makes a measurement, clicks a point), up to timeout s (max 110).",
-     {"timeout": {"type": "number"}, "types": {"type": "array", "items": {"type": "string", "enum": ["choice", "note", "measure", "pick", "panel_closed"]}}}),
+     {"timeout": {"type": "number"}, "types": {"type": "array", "items": {"type": "string", "enum": ["choice", "note", "measure", "pick", "gesture", "panel_closed"]}}}),
+    ("get_gestures", t_get_gestures,
+     "The user's laser-pointer marks (✎1, ✎2 ... drawn on the model with L / İşaretle): path points (mm), parts and holes/faces it "
+     "touched, whether it circled a region and what is inside it, camera. Returns the ones you have not read yet (all=true for every mark). "
+     "Read them whenever the user says 'here', 'this', 'şurası' or a ✎ number.",
+     {"design": DES, "all": {"type": "boolean"}}),
+    ("clear_gestures", t_clear_gestures, "Remove laser marks once handled: all of a design, or by numbers / ids.",
+     {"design": DES, "numbers": {"type": "array", "items": {"type": "integer"}}, "ids": {"type": "array", "items": {"type": "string"}}}),
+    ("get_pointer", t_get_pointer, "Where the user's mouse is over the model right now (point mm, part, hole/face under it).", {}),
     ("get_notes", t_get_notes,
      "Notes the user left by clicking on the model: point (mm), surface normal, part, feature under it (e.g. hole Ø), text, revision.",
      {"design": DES, "status": {"type": "string", "enum": ["open", "resolved", "all"]}}),
@@ -689,6 +738,10 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"history": history(q["design"])})
             if path == "/api/notes":
                 return self._send(200, {"notes": load_notes(q["design"])})
+            if path == "/api/gestures":
+                with hub.lock:
+                    gs = [g for g in hub.gestures if g["design"] == q["design"]]
+                return self._send(200, {"gestures": gs})
             if path == "/api/features":
                 return self._send(200, {"features": load_features(q["design"], q.get("rev"))})
             if path.startswith("/file/"):
@@ -739,6 +792,22 @@ class H(BaseHTTPRequestHandler):
                 body["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 hub.selection = {**hub.selection, **body}
                 hub.event({"type": "pick", **{k: body.get(k) for k in ("design", "viewport", "pick")}})
+                return self._send(200, {"ok": True})
+            if path == "/api/gesture":
+                with hub.lock:
+                    n = 1 + max([g["n"] for g in hub.gestures if g["design"] == body.get("design")] or [0])
+                    g = {**body, "n": n, "read": False, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+                    hub.gestures = (hub.gestures + [g])[-200:]
+                    hub.save_gestures()
+                hub.event({"type": "gesture", "design": body.get("design"), "n": n,
+                           "gesture": {k: v for k, v in g.items() if k not in ("screen_path", "points")}})
+                hub.broadcast({"type": "gestures", "design": body.get("design")})
+                return self._send(200, {"n": n})
+            if path == "/api/gestures/clear":
+                t_clear_gestures(body)
+                return self._send(200, {"ok": True})
+            if path == "/api/pointer":
+                hub.pointer = {**body, "t": time.time()}
                 return self._send(200, {"ok": True})
             if path == "/api/event":
                 hub.event(body)

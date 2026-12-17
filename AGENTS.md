@@ -17,6 +17,10 @@ The user looks at the model there, measures, and clicks points to leave notes fo
     images, buttons), then `wait_for_user` to get the button the user pressed, a new note or measurement.
   - Read the model: `get_features` (holes/cylinders with Ø, axis, centre; planar faces), `get_status`.
   - Read the user: `get_notes`, `resolve_note`, `get_selection` (last click, measurements).
+  - Laser marks: the user draws on the model (hold L, or ✎ İşaretle) to show "here". Each stroke is a numbered
+    mark ✎1, ✎2 … that stays on the model. When the user says "here/this/şurası" or a ✎ number, call
+    `get_gestures` (returns the marks you have not read yet: path points, parts and holes/faces touched, and for a
+    circled region what is inside it). `clear_gestures` once a mark is handled. `get_pointer` = where the mouse is now.
   - Anything else: `eval_js` runs JavaScript in the viewer (`app`, `THREE`).
 
 ## Conventions
