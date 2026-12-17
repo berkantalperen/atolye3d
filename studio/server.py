@@ -349,6 +349,24 @@ class Hub:
 hub = Hub()
 
 
+def viewer_version():
+    return str(int(max(f.stat().st_mtime for f in VIEWER.glob("*"))))
+
+
+def watch_viewer():
+    # Open tabs reload themselves when the viewer code changes.
+    last = viewer_version()
+    while True:
+        time.sleep(1.0)
+        try:
+            v = viewer_version()
+            if v != last:
+                last = v
+                hub.broadcast({"type": "hello", "viewer": v})
+        except Exception:
+            pass
+
+
 def designs_list():
     rows = []
     for f in sorted(DESIGNS.glob("*.sculta"), key=lambda f: -f.stat().st_mtime):
@@ -852,7 +870,7 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         q = hub.add(tab)
         try:
-            self.wfile.write(b": hello\n\n")
+            self.wfile.write(f"data: {json.dumps({'type': 'hello', 'viewer': viewer_version()})}\n\n".encode())
             self.wfile.flush()
             while True:
                 try:
@@ -875,6 +893,7 @@ def main():
     srv = ThreadingHTTPServer((HOST, PORT), H)
     srv.daemon_threads = True
     threading.Thread(target=builds.watch, daemon=True).start()
+    threading.Thread(target=watch_viewer, daemon=True).start()
     log("Atölye3D on", URL, "| designs:", DESIGNS)
     if "--open" in sys.argv:
         webbrowser.open(URL)

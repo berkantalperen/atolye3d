@@ -903,9 +903,14 @@ dlg.addEventListener('close', async () => {
   app.noteTarget = null;
 });
 $('#noteText').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { dlg.returnValue = 'ok'; dlg.close('ok'); } });
+// Physical key (KeyI, KeyL...) so Turkish and other layouts work (I -> ı on a Turkish keyboard).
+const keyOf = (e) => (e.code && e.code.startsWith('Key') ? e.code.slice(3).toLowerCase() : e.code && e.code.startsWith('Digit') ? e.code.slice(5) : e.key.toLowerCase());
+document.addEventListener('change', (e) => { if (e.target.tagName === 'SELECT') e.target.blur(); });
 window.addEventListener('keydown', (e) => {
-  if (['TEXTAREA', 'INPUT', 'SELECT'].includes(e.target.tagName) || dlg.open) return;
-  const k = e.key.toLowerCase(), v = app.active;
+  const t = e.target;
+  if (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && t.type !== 'range' && t.type !== 'checkbox') || dlg.open || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (t.tagName === 'SELECT' || t.tagName === 'INPUT') t.blur();
+  const k = keyOf(e), v = app.active;
   if (k === 'l') { if (!e.repeat) { app.laserKey = true; app.viewports.forEach((x) => (x.controls.enabled = false)); } return; }
   if (k === 'escape') app.setMode('look'); else if (k === 'm') app.setMode('measure'); else if (k === 'n') app.setMode('note');
   else if (k === 'i') app.setMode('point');
@@ -914,7 +919,7 @@ window.addEventListener('keydown', (e) => {
   else if ('1234'.includes(k)) v.setView({ view: ['iso', 'front', 'right', 'top'][+k - 1], fit: true });
 });
 window.addEventListener('keyup', (e) => {
-  if (e.key.toLowerCase() !== 'l') return;
+  if (keyOf(e) !== 'l') return;
   app.laserKey = false;
   app.viewports.forEach((v) => { if (v.stroke) v.endStroke(); v.controls.enabled = app.mode !== 'point'; });
 });
@@ -978,6 +983,7 @@ function connect() {
   const es = new EventSource('/events?tab=' + TAB);
   es.onmessage = async (ev) => {
     const m = JSON.parse(ev.data);
+    if (m.type === 'hello') { if (window.__viewerVer && window.__viewerVer !== m.viewer) location.reload(); window.__viewerVer = m.viewer; return; }
     if (m.type === 'build') {
       await refreshDesigns();
       for (const v of app.viewports) if (v.design === m.design) {
