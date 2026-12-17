@@ -1,0 +1,38 @@
+[
+  {
+    "id": "0192f2c1",
+    "status": "open",
+    "text": "Kaburgalar ince kalmış, 8 mm yap. Taban delikleri de M8 (9 mm) olsun.",
+    "point": [
+      26.43,
+      5.095,
+      28.903
+    ],
+    "normal": [
+      0,
+      -0.835,
+      0.5503
+    ],
+    "part": "braket",
+    "camera": {
+      "eye": [
+        124.77,
+        -124.77,
+        130.81
+      ],
+      "target": [
+        0,
+        0,
+        31
+      ],
+      "up": [
+        0,
+        0,
+        1
+      ],
+      "ortho": false
+    },
+    "rev": "119d352",
+    "created": "2026-12-17 14:58:03"
+  }
+]
