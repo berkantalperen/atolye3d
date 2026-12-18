@@ -129,16 +129,31 @@ $('#trayOpen').onclick = async () => {
 };
 
 // ------------------------------------------------------------------------------------ export, FreeCAD
+// in a gallery the models are ready-made meshes: the one the user clicked or selected
+function galleryPick(v) {
+  const names = [...new Set((v.selection || []).map((x) => x.info.part))];
+  const name = names[0] || (app.lastHit && (v.parts || []).some((p) => p.name === app.lastHit.part) ? app.lastHit.part : null);
+  const g = (v.parts || []).find((p) => p.name === name);
+  return g?.userData.galUrl ? { name, url: g.userData.galUrl } : null;
+}
 $('#stepBtn').onclick = () => {
-  const v = app.active; if (!v?.design) return;
+  const v = app.active; if (!v) return;
+  if (v.gallery) return note("Galerideki modeller hazır ağ dosyası (GLB), STEP'leri yok. Bir modele tıklayıp FreeCAD'de aç dersen GLB olarak açılır.");
+  if (!v.design) return note('Önce bir tasarım aç.');
   note('STEP hazırlanıyor…');
   const a = el('a'); a.href = `/export?design=${enc(v.design)}&format=step${v.rev ? '&rev=' + v.rev : ''}`; a.download = ''; a.click();
 };
 $('#fcBtn').onclick = async () => {
-  const v = app.active; if (!v?.design) return;
+  const v = app.active; if (!v) return;
   if (!app.freecad) return note('FreeCAD bulunamadı. Kurulu değilse: winget install FreeCAD.FreeCAD');
-  note('FreeCAD açılıyor…');
-  const r = await api('/api/freecad', { design: v.design, rev: v.rev || null });
+  let body;
+  if (v.gallery) {
+    const pick = galleryPick(v);
+    if (!pick) return note("Galeride önce açmak istediğin modele tıkla, sonra FreeCAD'de aç.");
+    body = { url: pick.url }; note(`${pick.name} FreeCAD'de açılıyor (ağ modeli, birkaç saniye sürer)…`);
+  } else if (v.design) { body = { design: v.design, rev: v.rev || null }; note("FreeCAD açılıyor (ilk açılış 10-20 s sürebilir)…"); }
+  else return note('Önce bir tasarım aç.');
+  const r = await api('/api/freecad', body);
   if (r.error) note('Açılamadı: ' + r.error);
 };
 

@@ -523,9 +523,27 @@ def open_in_freecad(d, rev: str | None = None) -> dict:
         raise RuntimeError("FreeCAD bulunamadı. Kur (winget install FreeCAD.FreeCAD) ya da studio/config.local.json içine "
                            '"freecad_exe" yaz.')
     f = export_model(d, "step", rev)
+    launch_freecad(exe, f)
+    return {"design": d.id, "opened": str(f), "freecad": exe}
+
+
+def launch_freecad(exe: str, f: Path):
     subprocess.Popen([exe, str(f)], cwd=str(f.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True)
-    return {"design": d.id, "opened": str(f), "freecad": exe}
+
+
+def open_gallery_file_in_freecad(url: str) -> dict:
+    """A ready-made gallery model (/gal/<id>/<path>.glb) opened in FreeCAD as a mesh."""
+    exe = freecad_exe()
+    if not exe:
+        raise RuntimeError("FreeCAD bulunamadı.")
+    gid, _, rel = unquote(url)[len("/gal/"):].partition("/")
+    root = Path(gallery_cfg(gid)["root"]).resolve()
+    f = (root / rel).resolve()
+    if not url.startswith("/gal/") or root not in f.parents or not f.is_file() or f.suffix.lower() not in (".glb", ".gltf", ".step", ".stl"):
+        raise ValueError(f"Galeri dosyası bulunamadı: {url}")
+    launch_freecad(exe, f)
+    return {"opened": str(f), "freecad": exe}
 
 
 # --------------------------------------------------------------------------- notes
@@ -1468,6 +1486,8 @@ class H(BaseHTTPRequestHandler):
                 hub.event({"type": "params", "design": r["design"], "values": r["written"], "scene": body.get("scene")})
                 return self._send(200, r)
             if path == "/api/freecad":
+                if body.get("url"):
+                    return self._send(200, open_gallery_file_in_freecad(body["url"]))
                 return self._send(200, open_in_freecad(ws.resolve(body["design"]), body.get("rev")))
             if path == "/api/thumb":
                 d = ws.resolve(body["design"])

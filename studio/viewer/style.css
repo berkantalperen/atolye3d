@@ -202,3 +202,6 @@ details.proj .cnt { color:var(--muted); font-weight:400; font-size:12px; }
 #palList div small { color:var(--muted); margin-left:auto; }
 #askDlg { width:440px; }
 #askCtx { font-size:12px; margin-top:4px; }
+.blk .animbar { max-width:calc(100% - 16px); bottom:8px; }
+.blk .animbar .as { width:auto; flex:1; min-width:50px; }
+.blk .animbar .al { min-width:0; }

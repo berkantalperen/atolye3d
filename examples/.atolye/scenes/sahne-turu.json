@@ -1,0 +1,170 @@
+{
+  "title": "Sahne turu: sana neleri böyle gösterebilirim",
+  "note": "Her kutu bir blok. Hepsi canlı.",
+  "blocks": [
+    {
+      "type": "text",
+      "w": 12,
+      "md": "**Sahne benim tuvalim.** Bir şeyi anlatırken sohbete yazmak yerine buraya tek sayfa kurarım. Aşağıda kullanabildiğim dokuz bloğun hepsi var. Her 3D görünümü döndürebilir, ölçebilir, **Keşfet'te aç ↗** ile kendi tezgâhına alabilirsin. Alttaki şeritten ya da **← →** ile eski sahnelere dönersin."
+    },
+    {
+      "type": "view",
+      "title": "1 · view: canlı 3D, hareketli",
+      "design": "pearl-winder/pearl_a_gimbal",
+      "label": "Pearl A açılıyor",
+      "w": 7,
+      "h": 400,
+      "anim": {
+        "preset": "open_deg"
+      }
+    },
+    {
+      "type": "params",
+      "title": "2 · params: kaydırıcılar",
+      "design": "pearl-winder/pearl_a_gimbal",
+      "names": [
+        "open_deg",
+        "spin_deg",
+        "window_d"
+      ],
+      "w": 5,
+      "ranges": {
+        "window_d": [
+          100,
+          150,
+          1
+        ]
+      }
+    },
+    {
+      "type": "compare",
+      "title": "3 · compare: iki sürüm yan yana (kameralar bağlı)",
+      "design": "ornekler/motor_braketi",
+      "a": "prev",
+      "b": "last",
+      "mode": "side",
+      "h": 300,
+      "w": 8
+    },
+    {
+      "type": "view",
+      "title": "4 · view: ölçülü ve kesitli",
+      "design": "ornekler/motor_montaji",
+      "w": 4,
+      "h": 300,
+      "section": {
+        "axis": "x",
+        "offset": 0
+      },
+      "display": {
+        "mode": "shaded",
+        "part_colors": true
+      },
+      "annotations": [
+        {
+          "type": "label",
+          "point": [
+            0,
+            22,
+            36
+          ],
+          "text": "mil ekseni"
+        }
+      ]
+    },
+    {
+      "type": "text",
+      "title": "5 · text: yazı ve dizilmiş formül",
+      "w": 4,
+      "md": "İncinin açıklığı açıyla şöyle büyür:\n\n$$a(\\theta) = 2r\\,\\sin\\!\\left(\\tfrac{\\theta}{2}\\right)$$\n\n$r = 65$ mm ve $\\theta = 90^\\circ$ için $a \\approx 91{,}9$ mm."
+    },
+    {
+      "type": "table",
+      "title": "6 · table",
+      "w": 4,
+      "columns": [
+        "θ (°)",
+        "açıklık (mm)"
+      ],
+      "rows": [
+        [
+          0,
+          0
+        ],
+        [
+          30,
+          33.6
+        ],
+        [
+          60,
+          65.0
+        ],
+        [
+          90,
+          91.9
+        ]
+      ],
+      "caption": "Yukarıdaki formülden hesaplandı."
+    },
+    {
+      "type": "chart",
+      "title": "7 · chart",
+      "w": 4,
+      "kind": "line",
+      "x": [
+        0,
+        15,
+        30,
+        45,
+        60,
+        75,
+        90
+      ],
+      "series": [
+        {
+          "name": "açıklık (mm)",
+          "y": [
+            0,
+            17.0,
+            33.6,
+            49.7,
+            65.0,
+            79.1,
+            91.9
+          ]
+        }
+      ],
+      "x_label": "θ (°)"
+    },
+    {
+      "type": "html",
+      "title": "8 · html: serbest tuval (istediğimi çizerim)",
+      "w": 6,
+      "h": 240,
+      "html": "<!doctype html><meta charset=\"utf-8\"><style>body{font:14px system-ui;margin:10px;color:#1d232a}input{width:260px}b{color:#8a3ffc}</style>\n<div>Açı θ: <input id=\"t\" type=\"range\" min=\"0\" max=\"90\" value=\"35\"> <b id=\"o\"></b></div>\n<svg id=\"s\" viewBox=\"-90 -90 180 100\" width=\"100%\" height=\"170\"></svg>\n<script>\nconst t=document.getElementById('t'),o=document.getElementById('o'),s=document.getElementById('s'),r=65;\nfunction d(){const a=t.value*Math.PI/180,x=r*Math.sin(a/2),y=-r*Math.cos(a/2);\no.textContent='θ = '+t.value+'°, açıklık = '+(2*x).toFixed(1)+' mm';\ns.innerHTML='<circle r=\"'+r+'\" fill=\"none\" stroke=\"#c9ced6\"/><path d=\"M0 0L'+(-x)+' '+y+'A'+r+' '+r+' 0 0 1 '+x+' '+y+'Z\" fill=\"#efe6fb\" stroke=\"#8a3ffc\"/><line x1=\"'+(-x)+'\" y1=\"'+y+'\" x2=\"'+x+'\" y2=\"'+y+'\" stroke=\"#0b6bcb\" stroke-width=\"2\"/>';}\nt.oninput=d;d();</script>"
+    },
+    {
+      "type": "choices",
+      "title": "9 · choices: sen seçersin, ben devam ederim",
+      "id": "tur",
+      "w": 6,
+      "prompt": "Bir düğmeye bas, seçimin bana gelir. Şimdi ne göstereyim?",
+      "options": [
+        {
+          "id": "pearl",
+          "label": "Pearl'ün üç konseptini karşılaştır"
+        },
+        {
+          "id": "cars",
+          "label": "Arabalara dön"
+        },
+        {
+          "id": "ok",
+          "label": "Tamam, anladım"
+        }
+      ]
+    }
+  ],
+  "by": "ajan",
+  "created": "2026-12-18 15:11:04"
+}

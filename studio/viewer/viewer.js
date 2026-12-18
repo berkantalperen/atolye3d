@@ -299,7 +299,7 @@ class Viewport {
     this.galleryLabels = [];
     ok.forEach((x, i) => {
       const b = boxes[i], c = b.getCenter(new THREE.Vector3()), g = new THREE.Group();
-      g.name = x.it.label; x.scene.position.sub(new THREE.Vector3(c.x, b.min.y, c.z)); g.add(x.scene);
+      g.name = x.it.label; g.userData.galUrl = x.it.url; x.scene.position.sub(new THREE.Vector3(c.x, b.min.y, c.z)); g.add(x.scene);
       g.position.set((i % cols - (cols - 1) / 2) * span, 0, Math.floor(i / cols) * span);
       root.add(g);
       const top = toS(new THREE.Vector3(g.position.x, b.max.y - b.min.y, g.position.z));
