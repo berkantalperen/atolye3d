@@ -102,6 +102,8 @@ Blocks: `view`, `compare`, `params`, `text`, `table`, `image`, `chart`, `choices
 
 - After a scene with `choices` or `params`, wait for the user: `atolye wait --timeout 100 --types choice,params,request`.
   It returns the button they pressed, the parameter values they wrote into the script, or a new request.
+- Configurations or poses side by side: several `view` blocks of the same design, each with its own
+  `"params": {"drawer": 1}` (the script is not touched).
 - Show mechanisms moving (`"anim": {"preset": "open_deg"}` in a view) instead of describing motion.
 - A real choice (variants, trade-offs) is two or three `view` blocks side by side plus `choices`, not a guess.
 - `rev` in a view and `a`/`b` in compare take a revision of that design: a git sha, `last` (its newest commit),

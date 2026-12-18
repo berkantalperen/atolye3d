@@ -1105,7 +1105,7 @@ class Viewport {
     const b = this.animBar;
     $('.ap', b).textContent = a.playing ? '⏸' : '▶';
     if (!this._scrubbing) $('.as', b).value = Math.round(a.pos * 1000);
-    $('.al', b).textContent = Object.entries(a.frames[Math.max(0, a.idx)]?.values || {}).map(([k, v]) => `${k} = ${(+v).toFixed(1)}`).join('  ');
+    $('.al', b).textContent = Object.entries(a.frames[Math.max(0, a.idx)]?.values || {}).filter(([k]) => { const tr = (a.tracks || []).find((x) => x.param === k); return !tr || tr.from !== tr.to; }).map(([k, v]) => `${k} = ${(+v).toFixed(1)}`).join('  ');
   }
   makeAnimBar() {
     const b = this.animBar = el('div', 'animbar', `<button class="ap" title="Oynat / duraklat (Boşluk)">▶</button><input class="as" type="range" min="0" max="1000" value="0"><span class="al"></span>

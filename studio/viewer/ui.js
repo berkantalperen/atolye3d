@@ -342,6 +342,13 @@ async function applyView(v, b, design, rev) {
   await v.open(design, rev || '', { keepCamera: false });
   if (v.disposed) return;
   v.tag.textContent = '';
+  const fixed = b.params && typeof b.params === 'object' && Object.keys(b.params).length ? b.params : null;   // this view's own parameter values
+  if (fixed && !rev) {
+    const r = await api('/api/variant', { design, values: fixed });
+    if (!r.url) { v.showError('Parametreli görünüm derlenemedi: ' + String(r.error || '').slice(0, 300)); return; }
+    await v.loadVariant(r.url); if (v.disposed) return;
+    v.setView({ view: 'iso', fit: true });
+  }
   if (b.display) v.setDisplay(typeof b.display === 'string' ? { mode: b.display } : b.display);
   if (b.parts) v.setParts(b.parts);
   if (b.section?.axis && b.section.axis !== 'none') v.setSection(b.section);
@@ -353,6 +360,7 @@ async function applyView(v, b, design, rev) {
     if (typeof a === 'string') a = { preset: a };
     if (a.preset) { const pr = ((await api('/api/params?design=' + enc(design))).anims || []).find((x) => x.param === a.preset); if (pr) a = { seconds: pr.seconds, easing: pr.easing, ...a, tracks: [{ param: pr.param, from: pr.from, to: pr.to }] }; }
     else if (a.param) a = { ...a, tracks: [{ param: a.param, from: a.from ?? 0, to: a.to ?? 90 }] };
+    if (a.tracks && fixed) a.tracks = [...a.tracks, ...Object.entries(fixed).filter(([k]) => !a.tracks.some((x) => x.param === k)).map(([k, x]) => ({ param: k, from: +x, to: +x }))];
     if (a.tracks && !v.disposed) await v.animCommand({ tracks: a.tracks, seconds: a.seconds, easing: a.easing, frames: a.frames, loop: a.loop });
   }
 }

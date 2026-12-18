@@ -4,7 +4,7 @@ units("mm")
 t = 6          # sac kalınlığı
 L = 86         # taban genişliği (x)
 W = 50         # taban derinliği (y)
-H = 62         # dikey plaka yüksekliği (z)
+H = 53 # dikey plaka yüksekliği (z)
 zc = 36        # motor ekseni yüksekliği
 tr = 8         # kaburga kalınlığı
 xr = 23        # kaburga ekseni (±x)

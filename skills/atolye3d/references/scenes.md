@@ -34,6 +34,7 @@ A live 3D viewport. The user can orbit, measure, section and mark inside it, and
 | `annotations` | list of items drawn on the model, see below |
 | `anim` | `{"preset": "open_deg"}` (a `# @anim` line of the script) or `{"param": "open_deg", "from": 0, "to": 90, "seconds": 2, "loop": "pingpong"}` |
 | `compare` | sha (or `"live"`) of another revision overlaid as an orange ghost |
+| `params` | `{"drawer": 1, "open_deg": 90}`: this view shows the design with these parameter values (the script is not touched); an `anim` keeps them fixed while it sweeps its own parameter. Use it to show configurations or poses side by side |
 
 Annotation items:
 
